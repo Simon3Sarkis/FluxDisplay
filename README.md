@@ -16,9 +16,19 @@ Antec's official **iFusion** software bundles Electron, Chromium, FFmpeg, and Op
 
 | Metric | Antec iFusion | **FluxDisplay** |
 | :--- | :---: | :---: |
-| **Disk Footprint** | ~911 MB | **~275 KB** (0 third-party DLLs) |
+| **Disk Footprint** | ~911 MB | **~346 KB** (~214 KB zipped, 0 third-party DLLs) |
 | **Idle Background RAM (Working Set)** | 250–400+ MB | **~1–5 MB** (trimmed in tray) |
 | **CPU Usage** | Continuous Electron loop | **~0.0%** (~2 ms per tick) |
+
+---
+
+## Download (Portable)
+
+Grab the latest pre-built portable `.zip` from the **[Releases](https://github.com/Simon3Sarkis/FluxDisplay/releases/latest)** page:
+
+1. Download **`FluxDisplay-v1.1.0-win-x64-portable.zip`** and extract it to a permanent folder (e.g., `C:\Tools\FluxDisplay`).
+2. Close **Antec iFusion / iUnity** if running.
+3. Run **`FluxDisplay.exe`** — left-click the taskbar tray icon to open/hide, or right-click to **Open**, **Pause/Resume**, toggle **Start with Windows**, or **Close FluxDisplay**.
 
 ---
 
