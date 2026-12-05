@@ -1,0 +1,15 @@
+# Build outputs
+bin/
+obj/
+publish/
+release/
+*.user
+*.suo
+*.pdb
+
+# IDE & OS
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
