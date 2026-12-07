@@ -235,6 +235,12 @@ public sealed class HidDisplay : IDisposable
         return true;
     }
 
+    public void Disconnect()
+    {
+        DisconnectInternal();
+        StatusText = "Disconnected";
+    }
+
     private void DisconnectInternal()
     {
         if (_handle != InvalidHandleValue)

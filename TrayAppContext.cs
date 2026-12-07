@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Microsoft.Win32;
 
 namespace FluxDisplay;
 
@@ -19,11 +20,13 @@ public sealed class TrayAppContext : ApplicationContext
     private readonly ToolStripMenuItem _pauseItem;
     private readonly ToolStripMenuItem _startupItem;
     private readonly System.Windows.Forms.Timer _timer;
+    private readonly System.Windows.Forms.Timer _resumeTimer;
     private readonly Icon _connectedIcon;
     private readonly Icon _disconnectedIcon;
 
     private MainForm? _mainForm;
     private bool _paused;
+    private bool _suspended;
     private bool _lastIconConnected;
     private int _lastCpuTenths = int.MinValue;
     private int _lastGpuTenths = int.MinValue;
@@ -115,6 +118,19 @@ public sealed class TrayAppContext : ApplicationContext
         _timer.Tick += (_, _) => PollAndSend();
         _timer.Start();
 
+        // One-shot delayed reconnect after Windows wakes from Sleep/Hibernate
+        _resumeTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+        _resumeTimer.Tick += (_, _) =>
+        {
+            _resumeTimer.Stop();
+            _suspended = false;
+            _display.Disconnect();
+            _display.TryConnect(force: true);
+            PollAndSend();
+        };
+
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
+
         PollAndSend();
 
         if (startMinimized)
@@ -127,12 +143,30 @@ public sealed class TrayAppContext : ApplicationContext
         }
     }
 
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Suspend)
+        {
+            _suspended = true;
+            _resumeTimer.Stop();
+            _display.Disconnect();
+        }
+        else if (e.Mode == PowerModes.Resume)
+        {
+            _resumeTimer.Stop();
+            _resumeTimer.Start();
+        }
+    }
+
     /// <summary>
-    /// Fast, zero-threadpool tick (~0.05 ms): 1 PawnIO SMN read + 1 NVML call + 1 65-byte HID write.
+    /// Fast, zero-threadpool tick (~0.05 ms): 1 PawnIO read + 1 NVML/ADL2 call + 1 65-byte HID write.
     /// Skips tray IPC and UI repaint work when values have not changed or the window is hidden.
     /// </summary>
     private void PollAndSend()
     {
+        if (_suspended)
+            return;
+
         TempReading reading = _monitor.ReadTemperatures();
         _lastReading = reading;
 
@@ -290,6 +324,8 @@ public sealed class TrayAppContext : ApplicationContext
     {
         if (disposing)
         {
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            _resumeTimer.Dispose();
             _timer.Dispose();
             _trayIcon.Visible = false;
             _trayIcon.Dispose();

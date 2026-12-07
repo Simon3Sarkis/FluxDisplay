@@ -23,6 +23,6 @@ SOFTWARE.
 ---
 
 Third-party binary module notice:
-- Resources/AMDFamily17.bin is an official signed PawnIO module from
-  PawnIO.Modules (https://github.com/namazso/PawnIO.Modules), licensed under
-  the Mozilla Public License 2.0 (MPL-2.0).
+- Resources/AMDFamily17.bin and Resources/IntelMSR.bin are official signed PawnIO
+  modules from PawnIO.Modules (https://github.com/namazso/PawnIO.Modules), licensed
+  under the Mozilla Public License 2.0 (MPL-2.0).

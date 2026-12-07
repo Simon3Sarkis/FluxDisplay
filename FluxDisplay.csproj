@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>FluxDisplay</AssemblyName>
     <RootNamespace>FluxDisplay</RootNamespace>
-    <Version>1.1.0</Version>
+    <Version>1.2.0</Version>
     <Product>FluxDisplay</Product>
     <Description>Ultra-lightweight background temperature display driver for Antec Flux Pro (VID 2022 PID 0522)</Description>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
@@ -33,6 +33,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Resources\AMDFamily17.bin" LogicalName="FluxDisplay.Resources.AMDFamily17.bin" />
+    <EmbeddedResource Include="Resources\IntelMSR.bin" LogicalName="FluxDisplay.Resources.IntelMSR.bin" />
     <EmbeddedResource Include="Resources\FluxDisplay.ico" LogicalName="FluxDisplay.Resources.FluxDisplay.ico" />
   </ItemGroup>
 
