@@ -44,7 +44,10 @@ internal static class Program
         using var display = new HidDisplay();
         Console.WriteLine($"CPU: {monitor.CpuName} ({monitor.CpuProblem ?? "OK"})");
         foreach (GpuDevice g in monitor.Gpus)
+        {
             Console.WriteLine($"GPU: {g.Name} [{g.Id}] {g.Read():0.000} C");
+            if (g.Details is not null) Console.WriteLine($"     {g.Details()}");
+        }
 
         bool ok = true;
         for (int i = 0; i < 8; i++)

@@ -21,10 +21,12 @@ public sealed class GpuDevice
     public readonly string Name;
     public readonly bool Discrete;
     public readonly Func<float?> Read;
+    /// <summary>The raw readings, for --test.</summary>
+    public readonly Func<string>? Details;
 
-    public GpuDevice(string id, string name, bool discrete, Func<float?> read)
+    public GpuDevice(string id, string name, bool discrete, Func<float?> read, Func<string>? details = null)
     {
-        Id = id; Name = name; Discrete = discrete; Read = read;
+        Id = id; Name = name; Discrete = discrete; Read = read; Details = details;
     }
 }
 
@@ -32,7 +34,7 @@ public sealed class GpuDevice
 /// Reads CPU and GPU temperature straight from the installed drivers, at the finest resolution each offers:
 ///   AMD Ryzen   PawnIO, SMN 0x59800            0.125 C steps
 ///   Intel Core  PawnIO, thermal status MSRs    1 C steps (hardware limit)
-///   NVIDIA      nvapi64.dll thermal sensors    1/256 C steps (NVML only reports whole degrees)
+///   NVIDIA      nvapi64.dll thermal sensors    1/256 C steps (whole degrees, then NVML, as fallback)
 ///   AMD Radeon  atiadlxx.dll (ADL2)            1 C steps on RDNA, finer on some older cards
 /// Short read failures (up to 5 ticks) repeat the last value so the case display does not flicker.
 /// </summary>
@@ -206,19 +208,33 @@ public sealed class HardwareMonitor : IDisposable
 
     #endregion
 
-    #region NVIDIA (NVAPI)
+    #region NVIDIA (NVAPI, NVML)
 
     private void InitNvidia()
     {
         IntPtr lib = Native.LoadSystemLibrary("nvapi64.dll");
-        if (lib == IntPtr.Zero || Native.Bind<NvQuery>(lib, "nvapi_QueryInterface") is not { } query) return;
+        if (lib != IntPtr.Zero && Native.Bind<NvQuery>(lib, "nvapi_QueryInterface") is { } query) InitNvapi(query);
+        if (_gpus.Count > 0 || !InitNvml() || _nvmlCount!(out uint count) != 0) return;
 
+        // NVAPI found nothing: use the driver's other interface alone (whole degrees)
+        for (uint i = 0; i < count; i++)
+        {
+            if (_nvmlByIndex!(i, out IntPtr dev) != 0) continue;
+            var text = new byte[96];
+            string name = _nvmlName!(dev, text, 96) == 0 ? ShortName(CString(text)) : "NVIDIA GPU";
+            _gpus.Add(new GpuDevice($"nvidia/{i}", name, true, () => NvmlTemp(dev), () => $"NVML {NvmlTemp(dev)}"));
+        }
+    }
+
+    private void InitNvapi(NvQuery query)
+    {
         T? Fn<T>(uint id) where T : Delegate =>
             query(id) is var p && p != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer<T>(p) : null;
 
         var init = Fn<NvInit>(0x0150E828);
         var enumGpus = Fn<NvEnumGpus>(0xE5AC921F);
         var getName = Fn<NvGetName>(0xCEEE8E9F);
+        var getBus = Fn<NvGetBus>(0x1BE0B8E5);
         var sensors = Fn<NvGetSensors>(0x65FE3AAD);          // fractional, GTX 10 series and newer
         var settings = Fn<NvGetThermalSettings>(0xE3640A56); // whole degrees, every card
         if (init is null || enumGpus is null || init() != 0) return;
@@ -230,33 +246,119 @@ public sealed class HardwareMonitor : IDisposable
         {
             IntPtr gpu = handles[i];
             var text = new byte[64];
-            string name = getName is not null && getName(gpu, text) == 0
-                ? ShortName(Encoding.ASCII.GetString(text).TrimEnd('\0'))
-                : "NVIDIA GPU";
+            string fullName = getName is not null && getName(gpu, text) == 0 ? CString(text) : "";
+            bool rtx50 = IsRtx50(fullName);
 
             // { version, sensorMask, reserved[8], temperature[32] in 1/256 C }
             var fine = new int[42];
             // { version, count, { controller, min, max, current, target }[3] }
             var coarse = new int[17];
+            int mask = 3; // the first two sensors
+            IntPtr nvml = IntPtr.Zero;
+            bool nvmlTried = false;
+
+            int ReadFine()
+            {
+                if (sensors is null) return -1;
+                Array.Clear(fine, 0, fine.Length);
+                fine[0] = (42 * 4) | (2 << 16);
+                fine[1] = mask;
+                return sensors(gpu, fine);
+            }
+
+            float? Whole()
+            {
+                if (settings is null) return null;
+                Array.Clear(coarse, 0, coarse.Length);
+                coarse[0] = (17 * 4) | (2 << 16);
+                return settings(gpu, 0, coarse) == 0 && coarse[1] > 0 && coarse[5] > 0 ? Plausible(coarse[5]) : null;
+            }
+
+            float? Nvml()
+            {
+                if (!nvmlTried)
+                {
+                    nvmlTried = true;
+                    if (getBus is not null && getBus(gpu, out int bus) == 0 && InitNvml() &&
+                        _nvmlByBus!($"0000:{bus:X2}:00.0", out IntPtr dev) == 0) nvml = dev;
+                }
+                return nvml != IntPtr.Zero ? NvmlTemp(nvml) : null;
+            }
 
             float? Read()
             {
-                if (sensors is not null)
+                int status = ReadFine();
+                if (status != 0 && mask != 1)
                 {
-                    fine[0] = (42 * 4) | (2 << 16);
-                    fine[1] = 1; // sensor 0 = GPU core
-                    if (sensors(gpu, fine) == 0 && fine[10] > 0) return Plausible(fine[10] / 256f);
+                    mask = 1; // a card with a single sensor refuses the wider question
+                    status = ReadFine();
                 }
-                if (settings is not null)
-                {
-                    coarse[0] = (17 * 4) | (2 << 16);
-                    if (settings(gpu, 0, coarse) == 0 && coarse[1] > 0) return Plausible(coarse[5]);
-                }
-                return null;
+                float? whole = Whole();
+                return (status == 0 ? PickNvidia(whole, fine[10], fine[11], rtx50) : whole) ?? Nvml();
             }
 
-            _gpus.Add(new GpuDevice($"nvidia/{i}", name, true, Read));
+            string Details()
+            {
+                int status = ReadFine();
+                return $"sensors: status {status}, mask {mask}, {fine[10] / 256f:0.00} / {fine[11] / 256f:0.00}; whole {Whole()}; NVML {Nvml()}";
+            }
+
+            _gpus.Add(new GpuDevice($"nvidia/{i}", fullName.Length > 0 ? ShortName(fullName) : "NVIDIA GPU", true, Read, Details));
         }
+    }
+
+    internal static bool IsRtx50(string name) =>
+        name.IndexOf("RTX 50", StringComparison.OrdinalIgnoreCase) is >= 0 and int i &&
+            i + 8 <= name.Length && char.IsDigit(name[i + 6]) && char.IsDigit(name[i + 7]) &&
+            name.IndexOf("RTX 5000", StringComparison.OrdinalIgnoreCase) < 0 || // the older workstation cards
+        name.IndexOf("Blackwell", StringComparison.OrdinalIgnoreCase) >= 0;
+
+    /// <summary>
+    /// The core temperature from the two fine sensors (1/256 C). The core is sensor 0 up to the RTX 40 series and sensor 1
+    /// on the RTX 50 series, where sensor 0 is no real reading. The whole-degree reading tells which one is right, and is
+    /// the answer itself when neither fits. Only without it does the card's name decide.
+    /// </summary>
+    internal static float? PickNvidia(float? whole, int sensor0, int sensor1, bool rtx50)
+    {
+        float? first = Fine(rtx50 ? sensor1 : sensor0), second = Fine(rtx50 ? sensor0 : sensor1);
+        if (whole is not float w) return first;
+        if (first is float a && Math.Abs(a - w) <= 3f) return a;
+        if (second is float b && Math.Abs(b - w) <= 3f) return b;
+        return w;
+
+        static float? Fine(int raw) => raw > 0 ? Plausible(raw / 256f) : null;
+    }
+
+    private bool _nvmlTried;
+    private NvmlCount? _nvmlCount;
+    private NvmlByIndex? _nvmlByIndex;
+    private NvmlByBus? _nvmlByBus;
+    private NvmlName? _nvmlName;
+    private NvmlTemperature? _nvmlTemp;
+
+    /// <summary>Only loaded when NVAPI gives no temperature.</summary>
+    private bool InitNvml()
+    {
+        if (_nvmlTried) return _nvmlTemp is not null;
+        _nvmlTried = true;
+        IntPtr lib = Native.LoadSystemLibrary("nvml.dll");
+        if (lib == IntPtr.Zero || Native.Bind<NvInit>(lib, "nvmlInit_v2") is not { } init || init() != 0) return false;
+        _nvmlCount = Native.Bind<NvmlCount>(lib, "nvmlDeviceGetCount_v2");
+        _nvmlByIndex = Native.Bind<NvmlByIndex>(lib, "nvmlDeviceGetHandleByIndex_v2");
+        _nvmlByBus = Native.Bind<NvmlByBus>(lib, "nvmlDeviceGetHandleByPciBusId_v2");
+        _nvmlName = Native.Bind<NvmlName>(lib, "nvmlDeviceGetName");
+        if (_nvmlCount is null || _nvmlByIndex is null || _nvmlByBus is null || _nvmlName is null) return false;
+        _nvmlTemp = Native.Bind<NvmlTemperature>(lib, "nvmlDeviceGetTemperature");
+        return _nvmlTemp is not null;
+    }
+
+    private float? NvmlTemp(IntPtr device) =>
+        _nvmlTemp!(device, 0, out uint c) == 0 && c > 0 ? Plausible(c) : null;
+
+    private static string CString(byte[] text)
+    {
+        int end = Array.IndexOf(text, (byte)0);
+        return Encoding.ASCII.GetString(text, 0, end < 0 ? text.Length : end);
     }
 
     #endregion
@@ -372,6 +474,13 @@ public sealed class HardwareMonitor : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvGetName(IntPtr gpu, [Out] byte[] name);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvGetSensors(IntPtr gpu, [In, Out] int[] data);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvGetThermalSettings(IntPtr gpu, int sensor, [In, Out] int[] data);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvGetBus(IntPtr gpu, out int bus);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlCount(out uint count);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlByIndex(uint index, out IntPtr device);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Ansi)] private delegate int NvmlByBus(string bus, out IntPtr device);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlName(IntPtr device, [Out] byte[] name, uint length);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlTemperature(IntPtr device, int sensor, out uint celsius);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate IntPtr AdlAlloc(int size);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int AdlCreate(AdlAlloc alloc, int connectedOnly, out IntPtr context);

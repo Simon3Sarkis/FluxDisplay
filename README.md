@@ -41,7 +41,7 @@ CPU temperature needs the free [PawnIO](https://pawnio.eu/) driver. If it is mis
   | Sensor | Source | Resolution |
   | :--- | :--- | :--- |
   | AMD Ryzen (Zen 1–5) | PawnIO, SMN `0x00059800` | 0.125 °C |
-  | NVIDIA GeForce | `nvapi64.dll` thermal sensors | 1/256 °C (older cards: 1 °C) |
+  | NVIDIA GeForce | `nvapi64.dll` thermal sensors, `nvml.dll` as fallback | 1/256 °C (older cards: 1 °C) |
   | Intel Core / Core Ultra | PawnIO, MSR `0x1B1` / `0x19C` | 1 °C (CPU limit, always shows `.0`) |
   | AMD Radeon | `atiadlxx.dll` (ADL2) | 1 °C on RDNA, finer on some older cards |
 
@@ -59,6 +59,7 @@ CPU temperature needs the free [PawnIO](https://pawnio.eu/) driver. If it is mis
   1. **Check the physical display button on the Antec Flux Pro I/O panel.** Pressing that button cycles the case screen through **Both On → CPU Only → GPU Only → Both Off** — it's easy to bump accidentally.
   2. **Close Antec iFusion / iUnity completely.** Running both apps at the same time causes them to fight over the same USB HID endpoint (`2022:0522`).
   3. **Verify PawnIO is installed** (from [pawnio.eu](https://pawnio.eu/)) if CPU shows `--.-`. Keep PawnIO installed if you uninstall iFusion.
+  4. **Still no temperature?** Quit FluxDisplay, run `.\FluxDisplay.exe --test | Out-Host` in PowerShell as administrator, and post the output in an [issue](https://github.com/Simon3Sarkis/FluxDisplay/issues).
 
 ---
 
