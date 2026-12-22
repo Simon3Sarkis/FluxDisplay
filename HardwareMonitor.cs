@@ -1,790 +1,405 @@
-using System.Reflection;
+using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32;
 
 namespace FluxDisplay;
 
-public sealed record SensorOption(string Id, string DisplayName)
+public readonly struct TempReading
 {
-    public override string ToString() => DisplayName;
+    public readonly float? Cpu;
+    public readonly float? Gpu;
+    public TempReading(float? cpu, float? gpu) { Cpu = cpu; Gpu = gpu; }
 }
 
-public readonly record struct TempReading(
-    float? CpuTempC,
-    float? GpuTempC,
-    string CpuSensorName,
-    string GpuSensorName);
+/// <summary>A GPU we can read; <see cref="Read"/> returns degrees C or null.</summary>
+public sealed class GpuDevice
+{
+    public readonly string Id;
+    public readonly string Name;
+    public readonly bool Discrete;
+    public readonly Func<float?> Read;
+
+    public GpuDevice(string id, string name, bool discrete, Func<float?> read)
+    {
+        Id = id; Name = name; Discrete = discrete; Read = read;
+    }
+}
 
 /// <summary>
-/// Ultra-lightweight native hardware temperature reader with zero third-party DLL dependencies:
-///   - CPU (AMD Ryzen Zen 1-5):  Direct PawnIOLib.dll -> AMDFamily17.bin -> ioctl_read_smn(0x00059800)
-///   - CPU (Intel Core / Ultra): Direct PawnIOLib.dll -> IntelMSR.bin    -> ioctl_read_msr(0x1A2 / 0x1B1 / 0x19C)
-///   - GPU (NVIDIA):             Direct nvml.dll      -> nvmlDeviceGetTemperature
-///   - GPU (AMD Radeon):         Direct atiadlxx.dll  -> ADL2 PMLog / OverdriveN / Overdrive5
-/// Holds last valid temperature across brief transient read misses (up to 5 ticks) to prevent display flicker.
+/// Reads CPU and GPU temperature straight from the installed drivers, at the finest resolution each offers:
+///   AMD Ryzen   PawnIO, SMN 0x59800            0.125 C steps
+///   Intel Core  PawnIO, thermal status MSRs    1 C steps (hardware limit)
+///   NVIDIA      nvapi64.dll thermal sensors    1/256 C steps (NVML only reports whole degrees)
+///   AMD Radeon  atiadlxx.dll (ADL2)            1 C steps on RDNA, finer on some older cards
+/// Short read failures (up to 5 ticks) repeat the last value so the case display does not flicker.
 /// </summary>
 public sealed class HardwareMonitor : IDisposable
 {
-    // AMD Zen SMN constants
-    private const uint SMN_THM_TCON_CUR_TMP = 0x00059800;
-    private const uint F17H_TEMP_OFFSET_FLAG = 0x00080000;
+    private const int MaxMisses = 5;
 
-    // Intel thermal MSR constants
-    private const uint MSR_TEMPERATURE_TARGET = 0x1A2;
-    private const uint IA32_PACKAGE_THERM_STATUS = 0x1B1;
-    private const uint IA32_THERM_STATUS = 0x19C;
+    private readonly List<GpuDevice> _gpus = new();
+    private Func<float?>? _readCpu;
+    private Hold _cpuHold, _gpuHold;
 
-    // NVIDIA NVML constants
-    private const uint NVML_TEMPERATURE_GPU = 0;
+    public string CpuName { get; private set; } = "CPU";
+    /// <summary>Why CPU temperature is unavailable, or null when it works.</summary>
+    public string? CpuProblem { get; private set; }
+    public bool PawnIoMissing { get; private set; }
+    public IReadOnlyList<GpuDevice> Gpus => _gpus;
+    /// <summary>Null picks the first discrete GPU.</summary>
+    public string? PreferredGpuId { get; set; }
 
-    // AMD ADL2 constants
-    private const int ADL_OK = 0;
-    private const int ADL_VENDOR_AMD = 0x1002;
-    private const int ADL_MAX_PATH = 256;
-    private const int ADL_PMLOG_MAX_SENSORS = 256;
-    private const int ADL_PMLOG_TEMPERATURE_EDGE = 8;
-    private const int ADL_PMLOG_TEMPERATURE_HOTSPOT = 27;
-    private const int ADL_PMLOG_TEMPERATURE_SOC = 29;
-    private const int ADL_ODN_TEMP_EDGE = 1;
-
-    private const int MaxTransientMisses = 5;
-
-    private enum CpuBackend { None, AmdSmn, IntelMsr }
-    private enum GpuKind { NvidiaNvml, AmdAdl }
-
-    private sealed record GpuDeviceEntry(
-        string Id,
-        string DisplayName,
-        GpuKind Kind,
-        bool IsDiscrete,
-        IntPtr NvmlHandle,
-        int AdlAdapterIndex);
-
-    private readonly string _cpuName;
-    private readonly string _cpuVendor;
-    private readonly List<SensorOption> _cpuOptions = [];
-    private readonly List<SensorOption> _gpuOptions = [];
-    private readonly List<GpuDeviceEntry> _gpuDevices = [];
-
-    // PawnIO native state (C:\Program Files\PawnIO\PawnIOLib.dll)
-    private IntPtr _pawnLib;
-    private IntPtr _pawnHandle;
-    private CpuBackend _cpuBackend = CpuBackend.None;
-    private float _intelTjMax = 100f;
-    private PawnOpenFn? _pawnOpen;
-    private PawnLoadFn? _pawnLoad;
-    private PawnExecFn? _pawnExec;
-    private PawnCloseFn? _pawnClose;
-    private readonly ulong[] _pawnIn = new ulong[1];
-    private readonly ulong[] _pawnOut = new ulong[1];
-
-    // NVIDIA NVML native state (C:\Windows\System32\nvml.dll)
-    private IntPtr _nvmlLib;
-    private bool _nvmlInitialized;
-    private NvmlShutdownFn? _nvmlShutdown;
-    private NvmlGetTempFn? _nvmlGetTemp;
-
-    // AMD ADL2 native state (C:\Windows\System32\atiadlxx.dll)
-    private IntPtr _adlLib;
-    private IntPtr _adlContext;
-    private AdlAllocCallback? _adlAllocCallback; // Pin delegate for lifetime of ADL context
-    private Adl2DestroyFn? _adlDestroy;
-    private Adl2PmLogGetFn? _adlPmLogGet;
-    private Adl2OdNTempGetFn? _adlOdNTempGet;
-    private Adl2Od5TempGetFn? _adlOd5TempGet;
-    private ADLPMLogDataOutput _pmLogBuf;
-
-    // Transient glitch hold state
-    private float? _lastGoodCpu;
-    private int _cpuMissCount;
-    private float? _lastGoodGpu;
-    private int _gpuMissCount;
-
-    private bool _disposed;
-
-    public string? PreferredCpuSensorId { get; set; }
-    public string? PreferredGpuSensorId { get; set; }
-
-    public string? CpuDiagnostic { get; private set; }
-    public string? GpuDiagnostic { get; private set; }
-
-    public IReadOnlyList<SensorOption> CpuSensorOptions => _cpuOptions;
-    public IReadOnlyList<SensorOption> GpuSensorOptions => _gpuOptions;
+    public GpuDevice? ActiveGpu =>
+        _gpus.Find(g => g.Id == PreferredGpuId) ?? (_gpus.Count > 0 ? _gpus[0] : null);
 
     public HardwareMonitor()
     {
-        (_cpuVendor, _cpuName) = ReadCpuIdentity();
-        InitPawnIo();
-        InitNvml();
-        InitAdl();
-
-        // Sort discrete GPUs ahead of integrated GPUs so Auto always picks the discrete GPU first
-        _gpuDevices.Sort((a, b) =>
-        {
-            int d = b.IsDiscrete.CompareTo(a.IsDiscrete);
-            if (d != 0) return d;
-            return a.Kind.CompareTo(b.Kind);
-        });
-
-        foreach (GpuDeviceEntry dev in _gpuDevices)
-            _gpuOptions.Add(new SensorOption(dev.Id, dev.DisplayName));
-
-        if (_gpuDevices.Count > 0)
-            GpuDiagnostic = null;
+        InitCpu();
+        InitNvidia();
+        InitRadeon();
+        // Stable: discrete cards first, otherwise driver order
+        var integrated = _gpus.FindAll(g => !g.Discrete);
+        _gpus.RemoveAll(g => !g.Discrete);
+        _gpus.AddRange(integrated);
     }
 
-    private static (string vendor, string name) ReadCpuIdentity()
-    {
-        string vendor = string.Empty;
-        string name = "CPU";
-        try
-        {
-            using RegistryKey? key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
-            if (key?.GetValue("VendorIdentifier") is string v)
-                vendor = v.Trim();
+    public TempReading Read() => new(_cpuHold.Apply(_readCpu?.Invoke()), _gpuHold.Apply(ActiveGpu?.Read()));
 
-            if (key?.GetValue("ProcessorNameString") is string raw && !string.IsNullOrWhiteSpace(raw))
-            {
-                string clean = raw.Trim();
-                foreach (string marker in new[] { " 32-Core", " 24-Core", " 16-Core", " 12-Core", " 8-Core", " 6-Core", " @", " with Radeon" })
-                {
-                    int idx = clean.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
-                    if (idx > 0)
-                        clean = clean[..idx];
-                }
-                name = clean.Trim();
-            }
-        }
-        catch
+    private struct Hold
+    {
+        private float? _last;
+        private int _misses;
+
+        public float? Apply(float? value)
         {
-            // Non-fatal
+            if (value > 0f) { _last = value; _misses = 0; }
+            else if (++_misses > MaxMisses) _last = null;
+            return _last;
         }
-        return (vendor, name);
     }
 
-    #region CPU (PawnIO: AMD Ryzen + Intel Core)
+    private static float? Plausible(float c) => c > -20f && c < 150f ? c : null;
 
-    private void InitPawnIo()
+    private static string ShortName(string name)
     {
-        string? dllPath = ResolvePawnIoDllPath();
-        if (dllPath is null || !NativeLibrary.TryLoad(dllPath, out _pawnLib))
+        foreach (string junk in new[] { "(R)", "(TM)", "NVIDIA ", "AMD ", "Intel " })
+            name = name.Replace(junk, "");
+        foreach (string tail in new[] { " @", " with Radeon", " CPU", " Processor" })
         {
-            CpuDiagnostic = "Install PawnIO (pawnio.eu) for CPU temps";
+            int i = name.IndexOf(tail, StringComparison.OrdinalIgnoreCase);
+            if (i > 0) name = name.Substring(0, i);
+        }
+        int core = name.IndexOf("-Core", StringComparison.OrdinalIgnoreCase); // "... 16-Core"
+        if (core > 0 && name.LastIndexOf(' ', core) is > 0 and int sp) name = name.Substring(0, sp);
+        return name.Trim();
+    }
+
+    #region CPU (PawnIO)
+
+    private IntPtr _pawn;
+    private PawnExec? _pawnExec;
+    private PawnClose? _pawnClose;
+    private readonly ulong[] _in = new ulong[1];
+    private readonly ulong[] _out = new ulong[1];
+    private float _tjMax = 100f;
+
+    private void InitCpu()
+    {
+        string vendor = "";
+        using (RegistryKey? key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0"))
+        {
+            vendor = key?.GetValue("VendorIdentifier") as string ?? "";
+            if (key?.GetValue("ProcessorNameString") is string raw && raw.Trim().Length > 0)
+                CpuName = ShortName(raw);
+        }
+
+        string dll = FindPawnIo();
+        IntPtr lib = File.Exists(dll) ? Native.LoadLibrary(dll) : IntPtr.Zero;
+        if (lib == IntPtr.Zero)
+        {
+            PawnIoMissing = true;
+            CpuProblem = "Needs the PawnIO driver";
             return;
         }
 
-        if (!TryBind(_pawnLib, "pawnio_open_win32", out _pawnOpen) ||
-            !TryBind(_pawnLib, "pawnio_load_win32", out _pawnLoad) ||
-            !TryBind(_pawnLib, "pawnio_execute_win32", out _pawnExec) ||
-            !TryBind(_pawnLib, "pawnio_close_win32", out _pawnClose))
+        var open = Native.Bind<PawnOpen>(lib, "pawnio_open_win32");
+        var load = Native.Bind<PawnLoad>(lib, "pawnio_load_win32");
+        _pawnExec = Native.Bind<PawnExec>(lib, "pawnio_execute_win32");
+        _pawnClose = Native.Bind<PawnClose>(lib, "pawnio_close_win32");
+        if (open is null || load is null || _pawnExec is null || _pawnClose is null)
         {
-            CpuDiagnostic = "PawnIOLib.dll missing expected exports";
+            CpuProblem = "PawnIO is too old, please update it";
             return;
         }
 
-        if (!_pawnOpen!(out _pawnHandle) || _pawnHandle == IntPtr.Zero)
+        if (!open(out _pawn))
         {
             int err = Marshal.GetLastWin32Error();
-            CpuDiagnostic = $"PawnIO open failed (Win32 error {err} — run as Administrator)";
+            _pawn = IntPtr.Zero;
+            CpuProblem = err == 5 ? "Run as administrator" : $"PawnIO error {err}";
             return;
         }
 
-        bool isIntel = _cpuVendor.Contains("Intel", StringComparison.OrdinalIgnoreCase) ||
-                       _cpuName.Contains("Intel", StringComparison.OrdinalIgnoreCase);
-
-        if (isIntel)
+        bool intel = vendor.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) >= 0;
+        byte[] module = LoadModule(intel ? "IntelMSR.bin" : "AMDFamily17.bin");
+        if (!load(_pawn, module, (UIntPtr)module.Length))
         {
-            byte[]? blob = LoadEmbeddedResource("FluxDisplay.Resources.IntelMSR.bin");
-            if (blob is null || blob.Length == 0 || !_pawnLoad!(_pawnHandle, blob, (nuint)blob.Length))
-            {
-                int err = Marshal.GetLastWin32Error();
-                CpuDiagnostic = $"PawnIO load IntelMSR failed (Win32 error {err})";
-                ClosePawnHandle();
-                return;
-            }
+            CpuProblem = $"CPU not supported (PawnIO error {Marshal.GetLastWin32Error()})";
+            return;
+        }
 
-            _cpuBackend = CpuBackend.IntelMsr;
-            _intelTjMax = ReadIntelTjMax();
-            _cpuOptions.Add(new SensorOption("intel/pkg", $"{_cpuName} — CPU Package"));
-            CpuDiagnostic = null;
+        if (intel)
+        {
+            if (Pawn("ioctl_read_msr", 0x1A2) is ulong t && ((t >> 16) & 0xFF) is >= 60 and <= 125)
+                _tjMax = (t >> 16) & 0xFF;
+            // Package sensor first, then core 0
+            _readCpu = () => IntelTemp(0x1B1) ?? IntelTemp(0x19C);
         }
         else
         {
-            byte[]? blob = LoadEmbeddedResource("FluxDisplay.Resources.AMDFamily17.bin");
-            if (blob is null || blob.Length == 0 || !_pawnLoad!(_pawnHandle, blob, (nuint)blob.Length))
-            {
-                int err = Marshal.GetLastWin32Error();
-                CpuDiagnostic = $"PawnIO load AMDFamily17 failed (Win32 error {err})";
-                ClosePawnHandle();
-                return;
-            }
-
-            _cpuBackend = CpuBackend.AmdSmn;
-            _cpuOptions.Add(new SensorOption("amd/tctl", $"{_cpuName} — Core (Tctl/Tdie)"));
-            CpuDiagnostic = null;
+            _readCpu = RyzenTemp;
         }
     }
 
-    private float ReadIntelTjMax()
+    private float? RyzenTemp()
     {
-        if (TryReadIntelMsr(MSR_TEMPERATURE_TARGET, out ulong val))
-        {
-            uint tj = (uint)((val >> 16) & 0xFF);
-            if (tj is >= 60 and <= 125)
-                return tj;
-        }
-        return 100f;
+        if (Pawn("ioctl_read_smn", 0x00059800) is not ulong v) return null;
+        uint raw = (uint)v;
+        if (raw is 0 or uint.MaxValue) return null;
+        float c = (raw >> 21) * 0.125f;
+        if ((raw & 0x80000) != 0) c -= 49f;
+        return Plausible(c);
     }
 
-    private bool TryReadIntelMsr(uint msr, out ulong value)
-    {
-        value = 0;
-        if (_pawnHandle == IntPtr.Zero || _pawnExec is null)
-            return false;
+    private float? IntelTemp(uint msr) =>
+        Pawn("ioctl_read_msr", msr) is ulong v && (v & (1UL << 31)) != 0
+            ? Plausible(_tjMax - ((v >> 16) & 0x7F))
+            : null;
 
-        _pawnIn[0] = msr;
-        _pawnOut[0] = 0;
-        if (_pawnExec(_pawnHandle, "ioctl_read_msr", _pawnIn, 1, _pawnOut, 1, out nuint ret) && ret >= 1)
-        {
-            value = _pawnOut[0];
-            return true;
-        }
-        return false;
+    private ulong? Pawn(string function, uint argument)
+    {
+        _in[0] = argument;
+        _out[0] = 0;
+        return _pawnExec!(_pawn, function, _in, (UIntPtr)1, _out, (UIntPtr)1, out UIntPtr n) && n != UIntPtr.Zero
+            ? _out[0]
+            : null;
     }
 
-    private float? ReadCpuTempRaw()
+    private static string FindPawnIo()
     {
-        if (_pawnHandle == IntPtr.Zero || _pawnExec is null)
-            return null;
-
-        if (_cpuBackend == CpuBackend.AmdSmn)
-        {
-            _pawnIn[0] = SMN_THM_TCON_CUR_TMP;
-            _pawnOut[0] = 0;
-
-            if (!_pawnExec(_pawnHandle, "ioctl_read_smn", _pawnIn, 1, _pawnOut, 1, out nuint ret) || ret < 1)
-                return null;
-
-            uint raw = (uint)_pawnOut[0];
-            if (raw == 0 || raw == 0xFFFFFFFF)
-                return null;
-
-            float temp = ((raw >> 21) & 0x7FFu) * 0.125f;
-            if ((raw & F17H_TEMP_OFFSET_FLAG) != 0)
-                temp -= 49.0f;
-
-            return temp is >= -20f and <= 130f ? temp : null;
-        }
-
-        if (_cpuBackend == CpuBackend.IntelMsr)
-        {
-            // Prefer CPU Package thermal status (0x1B1), fallback to Core 0 thermal status (0x19C)
-            if (TryReadIntelMsr(IA32_PACKAGE_THERM_STATUS, out ulong pkg) && (pkg & (1UL << 31)) != 0)
-            {
-                float temp = _intelTjMax - ((pkg >> 16) & 0x7Fu);
-                if (temp is >= -20f and <= 130f)
-                    return temp;
-            }
-
-            if (TryReadIntelMsr(IA32_THERM_STATUS, out ulong core) && (core & (1UL << 31)) != 0)
-            {
-                float temp = _intelTjMax - ((core >> 16) & 0x7Fu);
-                if (temp is >= -20f and <= 130f)
-                    return temp;
-            }
-        }
-
-        return null;
+        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PawnIO", "PawnIOLib.dll");
+        if (File.Exists(path)) return path;
+        using RegistryKey? key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO");
+        return key?.GetValue("InstallLocation") is string dir ? Path.Combine(dir.Trim('"'), "PawnIOLib.dll") : path;
     }
 
-    private static string? ResolvePawnIoDllPath()
+    private static byte[] LoadModule(string name)
     {
-        string defaultPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            "PawnIO",
-            "PawnIOLib.dll");
-        if (File.Exists(defaultPath))
-            return defaultPath;
-
-        try
-        {
-            using RegistryKey? key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO");
-            if (key?.GetValue("InstallLocation") is string dir)
-            {
-                string candidate = Path.Combine(dir, "PawnIOLib.dll");
-                if (File.Exists(candidate))
-                    return candidate;
-            }
-        }
-        catch
-        {
-            // Ignore
-        }
-
-        return "PawnIOLib.dll";
-    }
-
-    private static byte[]? LoadEmbeddedResource(string resourceName)
-    {
-        using Stream? s = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName);
-        if (s is null) return null;
-        byte[] data = new byte[s.Length];
-        int offset = 0;
-        while (offset < data.Length)
-        {
-            int read = s.Read(data, offset, data.Length - offset);
-            if (read == 0) break;
-            offset += read;
-        }
-        return data;
+        using Stream s = typeof(HardwareMonitor).Assembly.GetManifestResourceStream(name)!;
+        using var ms = new MemoryStream();
+        s.CopyTo(ms);
+        return ms.ToArray();
     }
 
     #endregion
 
-    #region GPU — NVIDIA (nvml.dll)
+    #region NVIDIA (NVAPI)
 
-    private void InitNvml()
+    private void InitNvidia()
     {
-        string sysPath = Path.Combine(Environment.SystemDirectory, "nvml.dll");
-        if (!NativeLibrary.TryLoad(File.Exists(sysPath) ? sysPath : "nvml.dll", out _nvmlLib))
+        IntPtr lib = Native.LoadSystemLibrary("nvapi64.dll");
+        if (lib == IntPtr.Zero || Native.Bind<NvQuery>(lib, "nvapi_QueryInterface") is not { } query) return;
+
+        T? Fn<T>(uint id) where T : Delegate =>
+            query(id) is var p && p != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer<T>(p) : null;
+
+        var init = Fn<NvInit>(0x0150E828);
+        var enumGpus = Fn<NvEnumGpus>(0xE5AC921F);
+        var getName = Fn<NvGetName>(0xCEEE8E9F);
+        var sensors = Fn<NvGetSensors>(0x65FE3AAD);          // fractional, GTX 10 series and newer
+        var settings = Fn<NvGetThermalSettings>(0xE3640A56); // whole degrees, every card
+        if (init is null || enumGpus is null || init() != 0) return;
+
+        var handles = new IntPtr[64];
+        if (enumGpus(handles, out int count) != 0) return;
+
+        for (int i = 0; i < count; i++)
         {
-            GpuDiagnostic ??= "No NVIDIA/AMD GPU driver library found";
-            return;
-        }
+            IntPtr gpu = handles[i];
+            var text = new byte[64];
+            string name = getName is not null && getName(gpu, text) == 0
+                ? ShortName(Encoding.ASCII.GetString(text).TrimEnd('\0'))
+                : "NVIDIA GPU";
 
-        if (!TryBind(_nvmlLib, "nvmlInit_v2", out NvmlInitFn? init) ||
-            !TryBind(_nvmlLib, "nvmlShutdown", out _nvmlShutdown) ||
-            !TryBind(_nvmlLib, "nvmlDeviceGetCount_v2", out NvmlGetCountFn? getCount) ||
-            !TryBind(_nvmlLib, "nvmlDeviceGetHandleByIndex_v2", out NvmlGetHandleFn? getHandle) ||
-            !TryBind(_nvmlLib, "nvmlDeviceGetName", out NvmlGetNameFn? getName) ||
-            !TryBind(_nvmlLib, "nvmlDeviceGetTemperature", out _nvmlGetTemp))
-        {
-            return;
-        }
+            // { version, sensorMask, reserved[8], temperature[32] in 1/256 C }
+            var fine = new int[42];
+            // { version, count, { controller, min, max, current, target }[3] }
+            var coarse = new int[17];
 
-        if (init!() != 0)
-            return;
-
-        _nvmlInitialized = true;
-
-        if (getCount!(out uint count) != 0 || count == 0)
-            return;
-
-        byte[] nameBuf = new byte[96];
-        for (uint i = 0; i < count; i++)
-        {
-            if (getHandle!(i, out IntPtr dev) != 0 || dev == IntPtr.Zero)
-                continue;
-
-            string gpuName = $"NVIDIA GPU #{i}";
-            Array.Clear(nameBuf);
-            if (getName!(dev, nameBuf, (uint)nameBuf.Length) == 0)
+            float? Read()
             {
-                int nul = Array.IndexOf(nameBuf, (byte)0);
-                gpuName = Encoding.ASCII.GetString(nameBuf, 0, nul >= 0 ? nul : nameBuf.Length).Trim();
+                if (sensors is not null)
+                {
+                    fine[0] = (42 * 4) | (2 << 16);
+                    fine[1] = 1; // sensor 0 = GPU core
+                    if (sensors(gpu, fine) == 0 && fine[10] > 0) return Plausible(fine[10] / 256f);
+                }
+                if (settings is not null)
+                {
+                    coarse[0] = (17 * 4) | (2 << 16);
+                    if (settings(gpu, 0, coarse) == 0 && coarse[1] > 0) return Plausible(coarse[5]);
+                }
+                return null;
             }
 
-            _gpuDevices.Add(new GpuDeviceEntry(
-                $"nvml/{i}/core",
-                $"{gpuName} — GPU Core",
-                GpuKind.NvidiaNvml,
-                IsDiscrete: true,
-                NvmlHandle: dev,
-                AdlAdapterIndex: -1));
+            _gpus.Add(new GpuDevice($"nvidia/{i}", name, true, Read));
         }
     }
 
     #endregion
 
-    #region GPU — AMD Radeon (atiadlxx.dll / ADL2)
+    #region AMD Radeon (ADL2)
 
-    private void InitAdl()
+    private IntPtr _adl;
+    private AdlDestroy? _adlDestroy;
+    private AdlAlloc? _adlAlloc; // must outlive the ADL context
+    private IntPtr _pmLog;
+    private const int PmLogSize = 4 + 256 * 8; // { size, { supported, value }[256] }
+
+    private void InitRadeon()
     {
-        string sysPath = Path.Combine(Environment.SystemDirectory, "atiadlxx.dll");
-        if (!NativeLibrary.TryLoad(File.Exists(sysPath) ? sysPath : "atiadlxx.dll", out _adlLib))
-            return;
+        IntPtr lib = Native.LoadSystemLibrary("atiadlxx.dll");
+        if (lib == IntPtr.Zero) return;
 
-        if (!TryBind(_adlLib, "ADL2_Main_Control_Create", out Adl2CreateFn? create) ||
-            !TryBind(_adlLib, "ADL2_Main_Control_Destroy", out _adlDestroy) ||
-            !TryBind(_adlLib, "ADL2_Adapter_NumberOfAdapters_Get", out Adl2NumAdaptersFn? getNum) ||
-            !TryBind(_adlLib, "ADL2_Adapter_AdapterInfo_Get", out Adl2AdapterInfoGetFn? getInfos))
-        {
-            return;
-        }
+        var create = Native.Bind<AdlCreate>(lib, "ADL2_Main_Control_Create");
+        _adlDestroy = Native.Bind<AdlDestroy>(lib, "ADL2_Main_Control_Destroy");
+        var getCount = Native.Bind<AdlCount>(lib, "ADL2_Adapter_NumberOfAdapters_Get");
+        var getInfo = Native.Bind<AdlInfo>(lib, "ADL2_Adapter_AdapterInfo_Get");
+        var pmLog = Native.Bind<AdlPmLog>(lib, "ADL2_New_QueryPMLogData_Get");
+        var odN = Native.Bind<AdlOdN>(lib, "ADL2_OverdriveN_Temperature_Get");
+        var od5 = Native.Bind<AdlOd5>(lib, "ADL2_Overdrive5_Temperature_Get");
+        if (create is null || _adlDestroy is null || getCount is null || getInfo is null) return;
 
-        // Optional temperature endpoints (driver/generation dependent)
-        TryBind(_adlLib, "ADL2_New_QueryPMLogData_Get", out _adlPmLogGet);
-        TryBind(_adlLib, "ADL2_OverdriveN_Temperature_Get", out _adlOdNTempGet);
-        TryBind(_adlLib, "ADL2_Overdrive5_Temperature_Get", out _adlOd5TempGet);
+        _adlAlloc = size => Marshal.AllocHGlobal(size);
+        if (create(_adlAlloc, 1, out _adl) != 0 || _adl == IntPtr.Zero) return;
+        if (getCount(_adl, out int count) != 0 || count <= 0) return;
 
-        if (_adlPmLogGet is null && _adlOdNTempGet is null && _adlOd5TempGet is null)
-            return;
-
-        _adlAllocCallback = static size => Marshal.AllocHGlobal(size);
-
-        if (create!(_adlAllocCallback, 1, out _adlContext) != ADL_OK || _adlContext == IntPtr.Zero)
-            return;
-
-        if (getNum!(_adlContext, out int numAdapters) != ADL_OK || numAdapters <= 0)
-            return;
-
-        int infoSize = Marshal.SizeOf<ADLAdapterInfo>();
-        int totalBytes = infoSize * numAdapters;
-        IntPtr buffer = Marshal.AllocHGlobal(totalBytes);
+        // Offsets into the native AdapterInfo struct
+        const int infoSize = 1572, index = 4, bus = 264, device = 268, vendor = 276, adapterName = 280;
+        _pmLog = Marshal.AllocHGlobal(PmLogSize);
+        IntPtr infos = Marshal.AllocHGlobal(infoSize * count);
         try
         {
-            // Zero buffer before native call
-            for (int i = 0; i < totalBytes; i += 8)
+            Marshal.Copy(new byte[infoSize * count], 0, infos, infoSize * count);
+            if (getInfo(_adl, infos, infoSize * count) != 0) return;
+
+            var seen = new HashSet<string>();
+            for (int i = 0; i < count; i++)
             {
-                if (i + 8 <= totalBytes)
-                    Marshal.WriteInt64(buffer, i, 0);
-                else
-                    Marshal.WriteByte(buffer, i, 0);
-            }
+                IntPtr info = infos + i * infoSize;
+                // Drivers report AMD's id either as hex 0x1002 or as the decimal number 1002
+                if (Marshal.ReadInt32(info, vendor) is not (0x1002 or 1002)) continue;
+                string id = $"radeon/{Marshal.ReadInt32(info, bus)}:{Marshal.ReadInt32(info, device)}";
+                if (!seen.Add(id)) continue; // one entry per display output
 
-            if (getInfos!(_adlContext, buffer, totalBytes) != ADL_OK)
-                return;
-
-            _pmLogBuf = new ADLPMLogDataOutput
-            {
-                size = Marshal.SizeOf<ADLPMLogDataOutput>(),
-                sensors = new ADLSingleSensorData[ADL_PMLOG_MAX_SENSORS]
-            };
-
-            var seenBusDev = new HashSet<(int bus, int dev)>();
-            for (int i = 0; i < numAdapters; i++)
-            {
-                var info = Marshal.PtrToStructure<ADLAdapterInfo>(IntPtr.Add(buffer, i * infoSize));
-                if (info.VendorID != ADL_VENDOR_AMD)
-                    continue;
-
-                if (!seenBusDev.Add((info.BusNumber, info.DeviceNumber)))
-                    continue;
-
-                string adapterName = string.IsNullOrWhiteSpace(info.AdapterName)
-                    ? $"AMD Radeon GPU #{info.AdapterIndex}"
-                    : info.AdapterName.Trim();
-
-                // Verify we can actually read a temperature from this AMD adapter before listing it
-                if (!ReadAdlGpuTempRaw(info.AdapterIndex).HasValue)
-                    continue;
-
-                bool isDiscrete =
-                    !adapterName.Equals("AMD Radeon(TM) Graphics", StringComparison.OrdinalIgnoreCase) &&
-                    !adapterName.Equals("AMD Radeon Graphics", StringComparison.OrdinalIgnoreCase) &&
-                    !adapterName.Contains("Vega ", StringComparison.OrdinalIgnoreCase);
-
-                _gpuDevices.Add(new GpuDeviceEntry(
-                    $"adl/{info.BusNumber}:{info.DeviceNumber}/edge",
-                    $"{adapterName} — GPU Core",
-                    GpuKind.AmdAdl,
-                    IsDiscrete: isDiscrete,
-                    NvmlHandle: IntPtr.Zero,
-                    AdlAdapterIndex: info.AdapterIndex));
+                int adapter = Marshal.ReadInt32(info, index);
+                string name = ShortName(Marshal.PtrToStringAnsi(info + adapterName) ?? "");
+                bool integrated = name is "Radeon Graphics" or "" || name.Contains("Vega ");
+                float? Read() => RadeonTemp(adapter, pmLog, odN, od5);
+                if (Read() is not null)
+                    _gpus.Add(new GpuDevice(id, name.Length > 0 ? name : "Radeon GPU", !integrated, Read));
             }
         }
         finally
         {
-            Marshal.FreeHGlobal(buffer);
+            Marshal.FreeHGlobal(infos);
         }
     }
 
-    private float? ReadAdlGpuTempRaw(int adapterIndex)
-    {
-        if (_adlContext == IntPtr.Zero)
-            return null;
+    private static readonly int[] PmLogSensors = { 8, 27, 29 }; // edge, hotspot, SoC
 
-        // 1. Modern RDNA 1 / 2 / 3 / 4 via PMLog
-        if (_adlPmLogGet is not null)
+    private float? RadeonTemp(int adapter, AdlPmLog? pmLog, AdlOdN? odN, AdlOd5? od5)
+    {
+        if (pmLog is not null)
         {
-            _pmLogBuf.size = Marshal.SizeOf<ADLPMLogDataOutput>();
-            if (_adlPmLogGet(_adlContext, adapterIndex, ref _pmLogBuf) == ADL_OK && _pmLogBuf.sensors is not null)
+            Marshal.WriteInt32(_pmLog, PmLogSize);
+            if (pmLog(_adl, adapter, _pmLog) == 0)
             {
-                foreach (int slot in new[] { ADL_PMLOG_TEMPERATURE_EDGE, ADL_PMLOG_TEMPERATURE_HOTSPOT, ADL_PMLOG_TEMPERATURE_SOC })
+                foreach (int s in PmLogSensors)
                 {
-                    if (slot < _pmLogBuf.sensors.Length && _pmLogBuf.sensors[slot].supported != 0)
-                    {
-                        int val = _pmLogBuf.sensors[slot].value;
-                        if (val is > 0 and < 150)
-                            return val;
-                    }
+                    int value = Marshal.ReadInt32(_pmLog, 8 + s * 8);
+                    if (Marshal.ReadInt32(_pmLog, 4 + s * 8) != 0 && value is > 0 and < 150) return value;
                 }
             }
         }
-
-        // 2. Polaris / Vega / RDNA via OverdriveN (milli-degrees C)
-        if (_adlOdNTempGet is not null &&
-            _adlOdNTempGet(_adlContext, adapterIndex, ADL_ODN_TEMP_EDGE, out int odnMilli) == ADL_OK &&
-            odnMilli > 0)
+        if (odN is not null && odN(_adl, adapter, 1, out int milli) == 0 && milli > 0) return Plausible(milli / 1000f);
+        if (od5 is not null)
         {
-            float c = odnMilli / 1000f;
-            if (c is > 0f and < 150f)
-                return c;
+            var t = new[] { 8, 0 }; // { size, milli-degrees }
+            if (od5(_adl, adapter, 0, t) == 0 && t[1] > 0) return Plausible(t[1] / 1000f);
         }
-
-        // 3. Legacy GCN via Overdrive5 (milli-degrees C)
-        if (_adlOd5TempGet is not null)
-        {
-            var t = new ADLTemperature { Size = Marshal.SizeOf<ADLTemperature>() };
-            if (_adlOd5TempGet(_adlContext, adapterIndex, 0, ref t) == ADL_OK && t.Temperature > 0)
-            {
-                float c = t.Temperature / 1000f;
-                if (c is > 0f and < 150f)
-                    return c;
-            }
-        }
-
         return null;
     }
 
     #endregion
-
-    public TempReading ReadTemperatures()
-    {
-        if (_disposed)
-            return new TempReading(null, null, "Stopped", "Stopped");
-
-        float? rawCpu = ReadCpuTempRaw();
-        float? cpuTemp = ApplyGlitchHold(rawCpu, ref _lastGoodCpu, ref _cpuMissCount);
-        string cpuName = _cpuOptions.Count > 0
-            ? _cpuOptions[0].DisplayName
-            : (CpuDiagnostic ?? "CPU sensor unavailable");
-
-        float? rawGpu = ReadGpuTempRaw(out string gpuName);
-        float? gpuTemp = ApplyGlitchHold(rawGpu, ref _lastGoodGpu, ref _gpuMissCount);
-
-        return new TempReading(cpuTemp, gpuTemp, cpuName, gpuName);
-    }
-
-    private static float? ApplyGlitchHold(float? current, ref float? lastGood, ref int missCount)
-    {
-        if (current.HasValue && current.Value > 0f)
-        {
-            lastGood = current.Value;
-            missCount = 0;
-            return current.Value;
-        }
-
-        if (lastGood.HasValue && missCount < MaxTransientMisses)
-        {
-            missCount++;
-            return lastGood.Value;
-        }
-
-        return null;
-    }
-
-    private float? ReadGpuTempRaw(out string sensorLabel)
-    {
-        if (_gpuDevices.Count == 0)
-        {
-            sensorLabel = GpuDiagnostic ?? "GPU sensor unavailable";
-            return null;
-        }
-
-        int idx = 0;
-        if (!string.IsNullOrWhiteSpace(PreferredGpuSensorId))
-        {
-            for (int i = 0; i < _gpuDevices.Count; i++)
-            {
-                if (string.Equals(_gpuDevices[i].Id, PreferredGpuSensorId, StringComparison.OrdinalIgnoreCase))
-                {
-                    idx = i;
-                    break;
-                }
-            }
-        }
-
-        GpuDeviceEntry chosen = _gpuDevices[idx];
-        sensorLabel = chosen.DisplayName;
-
-        if (chosen.Kind == GpuKind.NvidiaNvml && _nvmlGetTemp is not null)
-        {
-            if (_nvmlGetTemp(chosen.NvmlHandle, NVML_TEMPERATURE_GPU, out uint tempC) == 0 && tempC > 0)
-                return tempC;
-            return null;
-        }
-
-        if (chosen.Kind == GpuKind.AmdAdl)
-        {
-            return ReadAdlGpuTempRaw(chosen.AdlAdapterIndex);
-        }
-
-        return null;
-    }
-
-    private static bool TryBind<TDelegate>(IntPtr lib, string exportName, out TDelegate? del)
-        where TDelegate : Delegate
-    {
-        if (NativeLibrary.TryGetExport(lib, exportName, out IntPtr addr))
-        {
-            del = Marshal.GetDelegateForFunctionPointer<TDelegate>(addr);
-            return true;
-        }
-        del = null;
-        return false;
-    }
-
-    private void ClosePawnHandle()
-    {
-        if (_pawnHandle != IntPtr.Zero && _pawnClose is not null)
-        {
-            _pawnClose(_pawnHandle);
-            _pawnHandle = IntPtr.Zero;
-        }
-    }
 
     public void Dispose()
     {
-        if (_disposed)
-            return;
-        _disposed = true;
-
-        ClosePawnHandle();
-        if (_pawnLib != IntPtr.Zero)
-        {
-            NativeLibrary.Free(_pawnLib);
-            _pawnLib = IntPtr.Zero;
-        }
-
-        if (_nvmlInitialized && _nvmlShutdown is not null)
-        {
-            _nvmlShutdown();
-            _nvmlInitialized = false;
-        }
-        if (_nvmlLib != IntPtr.Zero)
-        {
-            NativeLibrary.Free(_nvmlLib);
-            _nvmlLib = IntPtr.Zero;
-        }
-
-        if (_adlContext != IntPtr.Zero && _adlDestroy is not null)
-        {
-            _adlDestroy(_adlContext);
-            _adlContext = IntPtr.Zero;
-        }
-        if (_adlLib != IntPtr.Zero)
-        {
-            NativeLibrary.Free(_adlLib);
-            _adlLib = IntPtr.Zero;
-        }
+        _readCpu = null;
+        _gpus.Clear();
+        if (_pawn != IntPtr.Zero) { _pawnClose?.Invoke(_pawn); _pawn = IntPtr.Zero; }
+        if (_adl != IntPtr.Zero) { _adlDestroy?.Invoke(_adl); _adl = IntPtr.Zero; }
+        if (_pmLog != IntPtr.Zero) { Marshal.FreeHGlobal(_pmLog); _pmLog = IntPtr.Zero; }
     }
 
-    #region Native Structs & Delegates
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
-    private struct ADLAdapterInfo
-    {
-        public int Size;
-        public int AdapterIndex;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = ADL_MAX_PATH)]
-        public string UDID;
-        public int BusNumber;
-        public int DeviceNumber;
-        public int FunctionNumber;
-        public int VendorID;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = ADL_MAX_PATH)]
-        public string AdapterName;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = ADL_MAX_PATH)]
-        public string DisplayName;
-        public int Present;
-        public int Exist;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = ADL_MAX_PATH)]
-        public string DriverPath;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = ADL_MAX_PATH)]
-        public string DriverPathExt;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = ADL_MAX_PATH)]
-        public string PNPString;
-        public int OSDisplayIndex;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ADLSingleSensorData
-    {
-        public int supported;
-        public int value;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ADLPMLogDataOutput
-    {
-        public int size;
-        [MarshalAs(UnmanagedType.ByValArray, SizeConst = ADL_PMLOG_MAX_SENSORS)]
-        public ADLSingleSensorData[] sensors;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ADLTemperature
-    {
-        public int Size;
-        public int Temperature;
-    }
+    #region Native signatures
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private delegate bool PawnOpenFn(out IntPtr handle);
-
+    private delegate bool PawnOpen(out IntPtr handle);
     [UnmanagedFunctionPointer(CallingConvention.Winapi, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private delegate bool PawnLoadFn(IntPtr handle, byte[] blob, nuint size);
-
+    private delegate bool PawnLoad(IntPtr handle, byte[] blob, UIntPtr size);
     [UnmanagedFunctionPointer(CallingConvention.Winapi, SetLastError = true, CharSet = CharSet.Ansi)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private delegate bool PawnExecFn(
-        IntPtr handle,
-        string name,
-        ulong[] input,
-        nuint inSize,
-        ulong[] output,
-        nuint outSize,
-        out nuint returnSize);
+    private delegate bool PawnExec(IntPtr handle, string name, ulong[] input, UIntPtr inCount, [Out] ulong[] output, UIntPtr outCount, out UIntPtr returned);
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate bool PawnClose(IntPtr handle);
 
-    [UnmanagedFunctionPointer(CallingConvention.Winapi, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private delegate bool PawnCloseFn(IntPtr handle);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate IntPtr NvQuery(uint id);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvInit();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvEnumGpus([Out] IntPtr[] handles, out int count);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvGetName(IntPtr gpu, [Out] byte[] name);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvGetSensors(IntPtr gpu, [In, Out] int[] data);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvGetThermalSettings(IntPtr gpu, int sensor, [In, Out] int[] data);
 
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int NvmlInitFn();
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int NvmlShutdownFn();
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int NvmlGetCountFn(out uint deviceCount);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int NvmlGetHandleFn(uint index, out IntPtr device);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int NvmlGetNameFn(IntPtr device, byte[] name, uint length);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int NvmlGetTempFn(IntPtr device, uint sensorType, out uint temp);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate IntPtr AdlAllocCallback(int size);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int Adl2CreateFn(AdlAllocCallback alloc, int enumConnectedAdapters, out IntPtr context);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int Adl2DestroyFn(IntPtr context);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int Adl2NumAdaptersFn(IntPtr context, out int numAdapters);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int Adl2AdapterInfoGetFn(IntPtr context, IntPtr infoBuffer, int inputSize);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int Adl2PmLogGetFn(IntPtr context, int adapterIndex, ref ADLPMLogDataOutput output);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int Adl2OdNTempGetFn(IntPtr context, int adapterIndex, int tempType, out int tempMilliC);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int Adl2Od5TempGetFn(IntPtr context, int adapterIndex, int thermalControllerIndex, ref ADLTemperature temp);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate IntPtr AdlAlloc(int size);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int AdlCreate(AdlAlloc alloc, int connectedOnly, out IntPtr context);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int AdlDestroy(IntPtr context);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int AdlCount(IntPtr context, out int count);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int AdlInfo(IntPtr context, IntPtr infos, int size);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int AdlPmLog(IntPtr context, int adapter, IntPtr data);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int AdlOdN(IntPtr context, int adapter, int type, out int milli);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int AdlOd5(IntPtr context, int adapter, int controller, [In, Out] int[] data);
 
     #endregion
+}
+
+internal static class Native
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr LoadLibrary(string path);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)]
+    private static extern IntPtr GetProcAddress(IntPtr module, string name);
+
+    /// <summary>Loads from System32 only: this process is elevated, so never search the app folder or PATH.</summary>
+    public static IntPtr LoadSystemLibrary(string name)
+    {
+        string path = Path.Combine(Environment.SystemDirectory, name);
+        return File.Exists(path) ? LoadLibrary(path) : IntPtr.Zero;
+    }
+
+    public static T? Bind<T>(IntPtr module, string export) where T : Delegate =>
+        GetProcAddress(module, export) is var p && p != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer<T>(p) : null;
 }

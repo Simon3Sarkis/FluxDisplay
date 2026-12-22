@@ -1,226 +1,126 @@
+using System;
+using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Text.Json;
+using System.Security;
+using System.Security.Principal;
+using System.Text.RegularExpressions;
 
 namespace FluxDisplay;
 
 public sealed class AppSettings
 {
-    private const string TaskName = "FluxDisplay";
-
-    // Task Scheduler 2.0 COM constants
-    private const int TASK_CREATE_OR_UPDATE = 6;
-    private const int TASK_LOGON_INTERACTIVE_TOKEN = 3;
-    private const int TASK_RUNLEVEL_HIGHEST = 1;
-    private const int TASK_TRIGGER_LOGON = 9;
-    private const int TASK_ACTION_EXEC = 0;
-    private const int TASK_INSTANCES_IGNORE_NEW = 2;
-
-    public string? CpuSensorId { get; set; }
     public string? GpuSensorId { get; set; }
     public int PollIntervalMs { get; set; } = 1000;
-    public bool StartMinimized { get; set; } = true;
+    /// <summary>Tenths of a degree on the case display (the window always shows them).</summary>
+    public bool ShowDecimals { get; set; } = true;
 
-    private static string SettingsPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        "FluxDisplay",
-        "settings.json");
+    private static string FilePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FluxDisplay", "settings.json");
 
     public static AppSettings Load()
     {
+        var s = new AppSettings();
         try
         {
-            if (File.Exists(SettingsPath))
+            if (File.Exists(FilePath))
             {
-                string json = File.ReadAllText(SettingsPath);
-                var loaded = JsonSerializer.Deserialize<AppSettings>(json);
-                if (loaded is not null)
-                {
-                    loaded.PollIntervalMs = Math.Clamp(loaded.PollIntervalMs, 250, 10000);
-                    return loaded;
-                }
+                // Three flat values: not worth loading a JSON library for
+                string json = File.ReadAllText(FilePath);
+                Match gpu = Regex.Match(json, "\"GpuSensorId\"\\s*:\\s*\"([^\"]*)\"");
+                Match ms = Regex.Match(json, "\"PollIntervalMs\"\\s*:\\s*(\\d{1,6})");
+                s.ShowDecimals = !Regex.IsMatch(json, "\"ShowDecimals\"\\s*:\\s*false");
+                if (gpu.Success) s.GpuSensorId = gpu.Groups[1].Value;
+                if (ms.Success) s.PollIntervalMs = Math.Max(250, Math.Min(10000, int.Parse(ms.Groups[1].Value)));
             }
         }
-        catch
-        {
-            // Fall back to defaults if settings file is corrupted
-        }
-
-        return new AppSettings();
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return s;
     }
 
     public void Save()
     {
         try
         {
-            string? dir = Path.GetDirectoryName(SettingsPath);
-            if (!string.IsNullOrEmpty(dir))
-                Directory.CreateDirectory(dir);
-
-            string json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(SettingsPath, json);
+            Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+            string gpu = GpuSensorId is null ? "null" : $"\"{GpuSensorId}\"";
+            File.WriteAllText(FilePath, $"{{\r\n  \"GpuSensorId\": {gpu},\r\n  \"PollIntervalMs\": {PollIntervalMs},\r\n  \"ShowDecimals\": {(ShowDecimals ? "true" : "false")}\r\n}}\r\n");
         }
-        catch
-        {
-            // Non-fatal
-        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
+}
 
-    /// <summary>
-    /// Checks Windows Task Scheduler directly via the native in-process COM API (Schedule.Service),
-    /// avoiding spawning schtasks.exe.
-    /// </summary>
-    public static bool IsStartWithWindowsEnabled()
+/// <summary>
+/// "Start with Windows" as a Task Scheduler logon task, which can start elevated without a UAC prompt.
+/// </summary>
+public static class StartupTask
+{
+    private const string TaskName = "FluxDisplay";
+    private const int ValidateOnly = 1, CreateOrUpdate = 6, InteractiveToken = 3;
+
+    public static bool IsEnabled()
     {
-        dynamic? service = null;
-        dynamic? folder = null;
-        dynamic? task = null;
+        object? task = null;
         try
         {
-            Type? serviceType = Type.GetTypeFromProgID("Schedule.Service");
-            if (serviceType is null)
-                return false;
-
-            service = Activator.CreateInstance(serviceType);
-            if (service is null)
-                return false;
-
-            service.Connect();
-            folder = service.GetFolder("\\");
-            task = folder.GetTask(TaskName);
-            return task is not null && (bool)task.Enabled;
+            task = Call(RootFolder(), "GetTask", TaskName);
+            return task is not null &&
+                   (bool)task.GetType().InvokeMember("Enabled", BindingFlags.GetProperty, null, task, null);
         }
-        catch
-        {
-            return false;
-        }
-        finally
-        {
-            ReleaseCom(task);
-            ReleaseCom(folder);
-            ReleaseCom(service);
-        }
+        catch (Exception) { return false; } // not registered
+        finally { if (task is not null) Marshal.ReleaseComObject(task); }
     }
 
-    /// <summary>
-    /// Registers or removes an ONLOGON task using the native Windows Task Scheduler 2.0 COM API
-    /// (taskschd.dll) with no external process spawning.
-    /// </summary>
-    public static bool SetStartWithWindows(bool enabled, out string? errorMessage)
+    /// <returns>Null on success, otherwise the reason it failed.</returns>
+    public static string? Set(bool enabled)
     {
-        errorMessage = null;
-        dynamic? service = null;
-        dynamic? folder = null;
-        dynamic? taskDef = null;
-        dynamic? trigger = null;
-        dynamic? action = null;
-
         try
         {
-            Type? serviceType = Type.GetTypeFromProgID("Schedule.Service");
-            if (serviceType is null)
-            {
-                errorMessage = "Windows Task Scheduler COM service is unavailable.";
-                return false;
-            }
-
-            service = Activator.CreateInstance(serviceType);
-            if (service is null)
-            {
-                errorMessage = "Could not initialize Windows Task Scheduler service.";
-                return false;
-            }
-
-            service.Connect();
-            folder = service.GetFolder("\\");
-
-            if (!enabled)
-            {
-                try
-                {
-                    folder.DeleteTask(TaskName, 0);
-                }
-                catch (FileNotFoundException)
-                {
-                    // Already removed
-                }
-                catch (COMException ex) when ((uint)ex.HResult == 0x80070002)
-                {
-                    // ERROR_FILE_NOT_FOUND — already removed
-                }
-                return true;
-            }
-
-            string? exePath = Environment.ProcessPath;
-            if (string.IsNullOrEmpty(exePath))
-            {
-                errorMessage = "Could not determine application executable path.";
-                return false;
-            }
-
-            taskDef = service.NewTask(0);
-            taskDef.RegistrationInfo.Description = "FluxDisplay lightweight CPU/GPU monitor for the Antec Flux Pro case display.";
-            taskDef.RegistrationInfo.Author = Environment.UserName;
-
-            taskDef.Principal.LogonType = TASK_LOGON_INTERACTIVE_TOKEN;
-            taskDef.Principal.RunLevel = TASK_RUNLEVEL_HIGHEST;
-
-            taskDef.Settings.Enabled = true;
-            taskDef.Settings.DisallowStartIfOnBatteries = false;
-            taskDef.Settings.StopIfGoingOnBatteries = false;
-            taskDef.Settings.ExecutionTimeLimit = "PT0S"; // Never auto-stop after 72h
-            taskDef.Settings.AllowHardTerminate = true;
-            taskDef.Settings.StartWhenAvailable = true;
-            taskDef.Settings.MultipleInstances = TASK_INSTANCES_IGNORE_NEW;
-
-            trigger = taskDef.Triggers.Create(TASK_TRIGGER_LOGON);
-            trigger.UserId = string.IsNullOrEmpty(Environment.UserDomainName)
-                ? Environment.UserName
-                : $"{Environment.UserDomainName}\\{Environment.UserName}";
-            trigger.Enabled = true;
-
-            action = taskDef.Actions.Create(TASK_ACTION_EXEC);
-            action.Path = exePath;
-            action.Arguments = "--minimized";
-            action.WorkingDirectory = Path.GetDirectoryName(exePath) ?? string.Empty;
-
-            folder.RegisterTaskDefinition(
-                TaskName,
-                taskDef,
-                TASK_CREATE_OR_UPDATE,
-                null,
-                null,
-                TASK_LOGON_INTERACTIVE_TOKEN,
-                null);
-
-            return true;
+            if (enabled) Register(CreateOrUpdate);
+            else if (IsEnabled()) Call(RootFolder(), "DeleteTask", TaskName, 0);
+            return null;
         }
-        catch (Exception ex)
-        {
-            errorMessage = ex.Message;
-            return false;
-        }
-        finally
-        {
-            ReleaseCom(action);
-            ReleaseCom(trigger);
-            ReleaseCom(taskDef);
-            ReleaseCom(folder);
-            ReleaseCom(service);
-        }
+        catch (Exception e) { return (e.InnerException ?? e).Message; }
     }
 
-    private static void ReleaseCom(object? obj)
+    /// <summary>Has Task Scheduler check the task definition without registering anything.</summary>
+    public static string? Validate()
     {
-        if (obj is not null && Marshal.IsComObject(obj))
-        {
-            try
-            {
-                Marshal.ReleaseComObject(obj);
-            }
-            catch
-            {
-                // Ignore cleanup failure
-            }
-        }
+        try { Register(ValidateOnly); return null; }
+        catch (Exception e) { return (e.InnerException ?? e).Message; }
     }
+
+    private static void Register(int flags)
+    {
+        string exe = Assembly.GetExecutingAssembly().Location;
+        string user = SecurityElement.Escape(WindowsIdentity.GetCurrent().User!.Value);
+        string xml = $"""
+            <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <RegistrationInfo><Description>Shows CPU and GPU temperature on the Antec Flux Pro case display.</Description></RegistrationInfo>
+              <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+              <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+              <Settings>
+                <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+                <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+                <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+                <StartWhenAvailable>true</StartWhenAvailable>
+                <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+              </Settings>
+              <Actions Context="Author"><Exec><Command>"{SecurityElement.Escape(exe)}"</Command><Arguments>--minimized</Arguments><WorkingDirectory>{SecurityElement.Escape(Path.GetDirectoryName(exe))}</WorkingDirectory></Exec></Actions>
+            </Task>
+            """;
+        object? task = Call(RootFolder(), "RegisterTask", TaskName, xml, flags, null, null, InteractiveToken, null);
+        if (task is not null) Marshal.ReleaseComObject(task);
+    }
+
+    private static object RootFolder()
+    {
+        object service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", throwOnError: true));
+        Call(service, "Connect");
+        return Call(service, "GetFolder", "\\")!;
+    }
+
+    // Plain late binding: "dynamic" would pull the whole C# runtime binder into memory
+    private static object? Call(object target, string method, params object?[] args) =>
+        target.GetType().InvokeMember(method, BindingFlags.InvokeMethod, null, target, args);
 }

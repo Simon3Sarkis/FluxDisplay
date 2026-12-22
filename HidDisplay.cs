@@ -1,3 +1,4 @@
+using System;
 using System.Runtime.InteropServices;
 
 namespace FluxDisplay;
@@ -8,6 +9,7 @@ namespace FluxDisplay;
 ///   USB VID: 0x2022, PID: 0x0522 (UsagePage 0xFF00, Usage 0x0001, OutputReportByteLength 65)
 ///   Payload (12 bytes starting at report offset 1, preceded by Report ID 0x00):
 ///     [0x55, 0xAA, 0x01, 0x01, 0x06, cpu_tens, cpu_ones, cpu_tenths, gpu_tens, gpu_ones, gpu_tenths, checksum]
+///   Digits are 0-9; 0xEE leaves a digit dark.
 /// </summary>
 public sealed class HidDisplay : IDisposable
 {
@@ -19,7 +21,7 @@ public sealed class HidDisplay : IDisposable
     private IntPtr _handle = InvalidHandleValue;
     private int _outputReportLength = 65;
     private byte[] _writeBuffer = new byte[65];
-    private long _lastConnectAttemptTick;
+    private readonly System.Diagnostics.Stopwatch _sinceAttempt = new();
     private bool _disposed;
 
     public bool IsConnected => _handle != InvalidHandleValue;
@@ -35,10 +37,9 @@ public sealed class HidDisplay : IDisposable
             return true;
 
         // Avoid hammering SetupDi enumeration every second if display is unplugged
-        long now = Environment.TickCount64;
-        if (!force && now - _lastConnectAttemptTick < 3000)
+        if (!force && _sinceAttempt.IsRunning && _sinceAttempt.ElapsedMilliseconds < 3000)
             return false;
-        _lastConnectAttemptTick = now;
+        _sinceAttempt.Restart();
 
         HidD_GetHidGuid(out Guid hidGuid);
 
@@ -80,8 +81,8 @@ public sealed class HidDisplay : IDisposable
                     if (string.IsNullOrEmpty(path))
                         continue;
 
-                    if (!path.Contains("vid_2022", StringComparison.OrdinalIgnoreCase) ||
-                        !path.Contains("pid_0522", StringComparison.OrdinalIgnoreCase))
+                    if (path!.IndexOf("vid_2022", StringComparison.OrdinalIgnoreCase) < 0 ||
+                        path.IndexOf("pid_0522", StringComparison.OrdinalIgnoreCase) < 0)
                     {
                         continue;
                     }
@@ -140,7 +141,7 @@ public sealed class HidDisplay : IDisposable
                     if (_writeBuffer.Length != _outputReportLength)
                         _writeBuffer = new byte[_outputReportLength];
                     else
-                        Array.Clear(_writeBuffer);
+                        Array.Clear(_writeBuffer, 0, _writeBuffer.Length);
 
                     // Pre-populate constant packet header once
                     _writeBuffer[0] = 0x00; // Report ID 0
@@ -169,49 +170,53 @@ public sealed class HidDisplay : IDisposable
         return false;
     }
 
-    public static byte[] BuildPayload(float cpuTempC, float gpuTempC)
+    /// <summary>A digit byte the display leaves dark.</summary>
+    private const byte Dark = 0xEE;
+
+    /// <param name="decimals">False rounds to whole degrees and leaves the tenths digit dark.</param>
+    public static byte[] BuildPayload(float? cpuTempC, float? gpuTempC, bool decimals = true)
     {
         byte[] payload = new byte[12];
-        WritePayloadInto(payload, 0, cpuTempC, gpuTempC);
+        WritePayloadInto(payload, 0, cpuTempC, gpuTempC, decimals);
         return payload;
     }
 
-    private static void WritePayloadInto(byte[] buf, int offset, float cpuTempC, float gpuTempC)
+    private static void WritePayloadInto(byte[] buf, int offset, float? cpuTempC, float? gpuTempC, bool decimals)
     {
-        EncodeDigits(cpuTempC, out byte cpuTens, out byte cpuOnes, out byte cpuTenths);
-        EncodeDigits(gpuTempC, out byte gpuTens, out byte gpuOnes, out byte gpuTenths);
-
         buf[offset + 0] = 0x55;
         buf[offset + 1] = 0xAA;
         buf[offset + 2] = 0x01;
         buf[offset + 3] = 0x01;
         buf[offset + 4] = 0x06;
-        buf[offset + 5] = cpuTens;
-        buf[offset + 6] = cpuOnes;
-        buf[offset + 7] = cpuTenths;
-        buf[offset + 8] = gpuTens;
-        buf[offset + 9] = gpuOnes;
-        buf[offset + 10] = gpuTenths;
+        EncodeDigits(buf, offset + 5, cpuTempC, decimals);
+        EncodeDigits(buf, offset + 8, gpuTempC, decimals);
 
-        // Constant header sum: 0x55 + 0xAA + 0x01 + 0x01 + 0x06 = 0x107 -> 0x07 mod 256
-        buf[offset + 11] = unchecked((byte)(0x07 + cpuTens + cpuOnes + cpuTenths + gpuTens + gpuOnes + gpuTenths));
+        byte sum = 0;
+        for (int i = 0; i < 11; i++) sum = unchecked((byte)(sum + buf[offset + i]));
+        buf[offset + 11] = sum;
     }
 
-    private static void EncodeDigits(float temp, out byte tens, out byte ones, out byte tenths)
+    private static void EncodeDigits(byte[] buf, int at, float? temp, bool decimals)
     {
-        if (float.IsNaN(temp) || float.IsInfinity(temp) || temp <= 0f)
-        {
-            tens = ones = tenths = 0;
+        buf[at] = buf[at + 1] = buf[at + 2] = Dark;
+        if (temp is not float t || float.IsNaN(t) || float.IsInfinity(t) || t <= 0f)
             return;
-        }
 
-        int scaled = (int)Math.Round(Math.Clamp(temp, 0f, 99.9f) * 10f, MidpointRounding.AwayFromZero);
-        tens = (byte)(scaled / 100);
-        ones = (byte)((scaled / 10) % 10);
-        tenths = (byte)(scaled % 10);
+        int tenths = decimals
+            ? (int)Math.Round(Math.Min(t, 99.9f) * 10f, MidpointRounding.AwayFromZero)
+            : (int)Math.Round(Math.Min(t, 99f), MidpointRounding.AwayFromZero) * 10;
+        buf[at] = (byte)(tenths / 100);
+        buf[at + 1] = (byte)(tenths / 10 % 10);
+        if (decimals) buf[at + 2] = (byte)(tenths % 10);
     }
 
-    public bool SendTemperatures(float cpuTempC, float gpuTempC)
+    /// <summary>Darkens the digits, so no old temperature stays on the case.</summary>
+    public void Clear()
+    {
+        if (IsConnected) SendTemperatures(null, null);
+    }
+
+    public bool SendTemperatures(float? cpuTempC, float? gpuTempC, bool decimals = true)
     {
         if (_disposed)
             return false;
@@ -219,7 +224,7 @@ public sealed class HidDisplay : IDisposable
         if (_handle == InvalidHandleValue && !TryConnect())
             return false;
 
-        WritePayloadInto(_writeBuffer, 1, cpuTempC, gpuTempC);
+        WritePayloadInto(_writeBuffer, 1, cpuTempC, gpuTempC, decimals);
 
         bool ok = WriteFile(_handle, _writeBuffer, (uint)_writeBuffer.Length, out uint written, IntPtr.Zero);
         if (!ok || written != _writeBuffer.Length)

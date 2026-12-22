@@ -1,615 +1,340 @@
-using System.ComponentModel;
+using System;
+using System.Collections.Generic;
+using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Drawing.Text;
 using System.Runtime.InteropServices;
+using System.Windows.Forms;
 
 namespace FluxDisplay;
 
-internal static class FluentTheme
+internal static class Theme
 {
-    public static readonly Color WindowBg = Color.FromArgb(32, 32, 32);         // #202020 Win11 Dark Mica base
-    public static readonly Color CardBg = Color.FromArgb(43, 43, 43);           // #2B2B2B Layer Fill Dark
-    public static readonly Color CardBorder = Color.FromArgb(56, 56, 56);       // #383838 Card Stroke Dark
-    public static readonly Color ControlBg = Color.FromArgb(51, 51, 51);        // #333333 Control Fill Dark
-    public static readonly Color ControlHover = Color.FromArgb(62, 62, 62);     // #3E3E3E
-    public static readonly Color ControlPressed = Color.FromArgb(42, 42, 42);   // #2A2A2A
-    public static readonly Color ControlBorder = Color.FromArgb(72, 72, 72);    // #484848
-    public static readonly Color Divider = Color.FromArgb(54, 54, 54);          // #363636
+    public static readonly Color Window = Color.FromArgb(28, 28, 30);
+    public static readonly Color Card = Color.FromArgb(40, 40, 43);
+    public static readonly Color Control = Color.FromArgb(56, 56, 60);
+    public static readonly Color ControlHover = Color.FromArgb(68, 68, 73);
+    public static readonly Color Line = Color.FromArgb(54, 54, 58);
+    public static readonly Color Text = Color.FromArgb(245, 245, 247);
+    public static readonly Color TextDim = Color.FromArgb(165, 165, 172);
+    public static readonly Color Accent = Color.FromArgb(96, 205, 255);
+    public static readonly Color Good = Color.FromArgb(108, 203, 95);
+    public static readonly Color Warm = Color.FromArgb(245, 183, 73);
+    public static readonly Color Hot = Color.FromArgb(255, 110, 118);
 
-    public static readonly Color Accent = Color.FromArgb(96, 205, 255);         // #60CDFF Win11 Dark Accent
-    public static readonly Color AccentFill = Color.FromArgb(0, 120, 212);      // #0078D4 Win11 Accent Button
-    public static readonly Color AccentHover = Color.FromArgb(24, 134, 219);
-    public static readonly Color AccentPressed = Color.FromArgb(0, 102, 184);
+    public static Color ForTemp(float? c) => c >= 90f ? Hot : c >= 75f ? Warm : Accent;
 
-    public static readonly Color TextPrimary = Color.FromArgb(255, 255, 255);
-    public static readonly Color TextSecondary = Color.FromArgb(172, 172, 172);
-    public static readonly Color TextMuted = Color.FromArgb(130, 130, 130);
+    private static readonly string TextFamily = Installed("Segoe UI Variable Text", "Segoe UI");
+    private static readonly string NumberFamily = Installed("Segoe UI Variable Display Semib", "Segoe UI Semibold");
 
-    public static readonly Color Success = Color.FromArgb(108, 203, 95);        // #6CCB5F Win11 System Green
-    public static readonly Color Warning = Color.FromArgb(245, 183, 73);        // #F5B749
-    public static readonly Color Danger = Color.FromArgb(255, 118, 126);        // #FF767E
-    public static readonly Color DangerBg = Color.FromArgb(68, 36, 40);
-    public static readonly Color DangerHover = Color.FromArgb(92, 42, 48);
-    public static readonly Color DangerBorder = Color.FromArgb(120, 56, 62);
-
-    private static readonly string BodyFontFamily = ResolveFont("Segoe UI Variable Text", "Segoe UI");
-    private static readonly string DisplayFontFamily = ResolveFont("Segoe UI Variable Display", "Segoe UI");
-
-    private static string ResolveFont(string preferred, string fallback)
+    private static string Installed(string wanted, string fallback)
     {
-        try
-        {
-            using var probe = new Font(preferred, 10f);
-            if (probe.Name.Equals(preferred, StringComparison.OrdinalIgnoreCase))
-                return preferred;
-        }
-        catch
-        {
-            // Ignore and use fallback
-        }
-        return fallback;
+        using var probe = new Font(wanted, 10f);
+        return probe.Name.Equals(wanted, StringComparison.OrdinalIgnoreCase) ? wanted : fallback;
     }
 
-    public static Font Body(float size, FontStyle style = FontStyle.Regular) => new(BodyFontFamily, size, style);
-    public static Font Display(float size, FontStyle style = FontStyle.Regular) => new(DisplayFontFamily, size, style);
+    public static Font TextFont(float px) => new(TextFamily, px, GraphicsUnit.Pixel);
+    public static Font NumberFont(float px) => new(NumberFamily, px, GraphicsUnit.Pixel);
 
-    // Cached shared fonts to avoid per-paint GDI allocations
-    public static readonly Font FontBody8 = Body(8f);
-    public static readonly Font FontBody85Bold = Body(8.5f, FontStyle.Bold);
-    public static readonly Font FontBody9 = Body(9f);
-    public static readonly Font FontBody95 = Body(9.5f);
-    public static readonly Font FontBody95Bold = Body(9.5f, FontStyle.Bold);
-    public static readonly Font FontDisplay13 = Display(13f);
-    public static readonly Font FontDisplay15Bold = Display(15f, FontStyle.Bold);
-    public static readonly Font FontDisplay26Bold = Display(26f, FontStyle.Bold);
-
-    public static GraphicsPath RoundedRect(RectangleF rect, float radius)
+    public static void FillRound(Graphics g, Color color, RectangleF r, float radius)
     {
-        float r = Math.Min(radius, Math.Min(rect.Width, rect.Height) / 2f);
-        float d = r * 2f;
-        var path = new GraphicsPath();
-        if (d <= 0.5f)
-        {
-            path.AddRectangle(rect);
-            return path;
-        }
-        path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-        path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
-        path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
-        path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+        float d = Math.Min(radius * 2f, Math.Min(r.Width, r.Height));
+        using var path = new GraphicsPath();
+        path.AddArc(r.X, r.Y, d, d, 180, 90);
+        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
         path.CloseFigure();
-        return path;
+        using var brush = new SolidBrush(color);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.Half;
+        g.FillPath(brush, path);
+        g.PixelOffsetMode = PixelOffsetMode.Default;
     }
 
-    [DllImport("uxtheme.dll", EntryPoint = "#135", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern int SetPreferredAppMode(int preferredAppMode);
+    [DllImport("uxtheme.dll", EntryPoint = "#135")]
+    private static extern int SetPreferredAppMode(int mode);
 
-    [DllImport("uxtheme.dll", EntryPoint = "#136", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern void FlushMenuThemes();
-
-    public static void EnableProcessDarkMode()
+    public static void EnableDarkMenus()
     {
-        try
-        {
-            _ = SetPreferredAppMode(2); // ForceDark
-            FlushMenuThemes();
-        }
-        catch
-        {
-            // Older Windows builds may not expose undocumented uxtheme ordinals
-        }
+        try { SetPreferredAppMode(2); }
+        catch (EntryPointNotFoundException) { } // undocumented, missing on older Windows 10
     }
 }
 
-/// <summary>
-/// Rounded Windows 11 Settings-style surface card.
-/// </summary>
-internal class FluentCard : Panel
+/// <summary>The last minute or so of one temperature. Owned by the tray so the graph survives closing the window.</summary>
+internal sealed class History
 {
-    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public int CornerRadius { get; set; } = 10;
+    public const int Capacity = 60;
+    private readonly float[] _values = new float[Capacity];
+    private int _next;
+    public int Count { get; private set; }
 
-    public FluentCard()
+    public void Add(float? value)
+    {
+        if (value is not float v) return;
+        _values[_next] = v;
+        _next = (_next + 1) % Capacity;
+        if (Count < Capacity) Count++;
+    }
+
+    public void Clear() => Count = 0;
+
+    /// <summary>0 is the oldest sample.</summary>
+    public float this[int i] => _values[(_next - Count + i + Capacity) % Capacity];
+}
+
+/// <summary>Rounded panel. Child layout is done by the form.</summary>
+internal class Card : Panel
+{
+    public Card()
     {
         DoubleBuffered = true;
-        BackColor = FluentTheme.WindowBg;
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        ResizeRedraw = true;
+        BackColor = Theme.Window;
     }
 
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-        using var path = FluentTheme.RoundedRect(rect, CornerRadius);
-        using var fill = new SolidBrush(FluentTheme.CardBg);
-        using var border = new Pen(FluentTheme.CardBorder, 1f);
-        e.Graphics.FillPath(fill, path);
-        e.Graphics.DrawPath(border, path);
-    }
+    /// <summary>Pixels per 96-dpi unit, set by the form.</summary>
+    public float Scaling = 1f;
+    protected int S(float v) => (int)Math.Round(v * Scaling);
+
+    protected override void OnPaint(PaintEventArgs e) =>
+        Theme.FillRound(e.Graphics, Theme.Card, ClientRectangle, S(10));
 }
 
-/// <summary>
-/// Live CPU/GPU metric card with dynamic thermal gauge bar.
-/// </summary>
-internal sealed class FluentTempCard : Control
+/// <summary>One big temperature with its device name and a quiet history line.</summary>
+internal sealed class TempCard : Card
 {
     private readonly string _title;
-    private readonly Color _titleAccent;
-    private float? _tempC;
-    private string _sensorName = "Detecting...";
+    private readonly History _history;
+    private float? _temp;
+    private string _device = "";
+    private Font? _number, _unit, _label;
 
-    public FluentTempCard(string title, Color titleAccent)
+    public TempCard(string title, History history)
     {
         _title = title;
-        _titleAccent = titleAccent;
-        DoubleBuffered = true;
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        _history = history;
+        AccessibleRole = AccessibleRole.StaticText;
     }
 
-    public void UpdateReading(float? tempC, string sensorName)
+    public void SetScale(float scale)
     {
-        if (_tempC == tempC && string.Equals(_sensorName, sensorName, StringComparison.Ordinal))
-            return;
-        _tempC = tempC;
-        _sensorName = sensorName;
+        DisposeFonts();
+        Scaling = scale;
+        _number = Theme.NumberFont(42 * scale);
+        _unit = Theme.TextFont(17 * scale);
+        _label = Theme.TextFont(12.5f * scale);
+    }
+
+    public void Update(float? temp, string device)
+    {
+        _temp = temp;
+        _device = device;
+        AccessibleName = $"{_title} {Format(temp)} °C, {device}";
         Invalidate();
     }
 
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        Graphics g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-
-        var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-        using var cardPath = FluentTheme.RoundedRect(rect, 10f);
-        using var fill = new SolidBrush(FluentTheme.CardBg);
-        using var border = new Pen(FluentTheme.CardBorder, 1f);
-        g.FillPath(fill, cardPath);
-        g.DrawPath(border, cardPath);
-
-        // Title label (CPU / GPU)
-        using var titleBrush = new SolidBrush(_titleAccent);
-        g.DrawString(_title, FluentTheme.FontBody85Bold, titleBrush, 16, 12);
-
-        // Temperature value + unit
-        string numText = _tempC.HasValue ? $"{_tempC.Value:0.0}" : "--.-";
-        using var valBrush = new SolidBrush(FluentTheme.TextPrimary);
-        using var unitBrush = new SolidBrush(FluentTheme.TextSecondary);
-
-        SizeF numSize = g.MeasureString(numText, FluentTheme.FontDisplay26Bold);
-        g.DrawString(numText, FluentTheme.FontDisplay26Bold, valBrush, 14, 30);
-        g.DrawString("°C", FluentTheme.FontDisplay13, unitBrush, 14 + numSize.Width - 6, 44);
-
-        // Thermal progress bar
-        float barX = 16;
-        float barY = 82;
-        float barW = Width - 32;
-        float barH = 5;
-
-        using var trackPath = FluentTheme.RoundedRect(new RectangleF(barX, barY, barW, barH), 2.5f);
-        using var trackBrush = new SolidBrush(Color.FromArgb(62, 62, 62));
-        g.FillPath(trackBrush, trackPath);
-
-        if (_tempC.HasValue && _tempC.Value > 0f)
-        {
-            float pct = Math.Clamp(_tempC.Value / 100f, 0.04f, 1f);
-            Color barColor = _tempC.Value switch
-            {
-                >= 80f => FluentTheme.Danger,
-                >= 60f => FluentTheme.Warning,
-                _ => _titleAccent
-            };
-            using var barPath = FluentTheme.RoundedRect(new RectangleF(barX, barY, barW * pct, barH), 2.5f);
-            using var barBrush = new SolidBrush(barColor);
-            g.FillPath(barBrush, barPath);
-        }
-
-        // Sensor subtitle
-        var subRect = new Rectangle(16, 94, Width - 32, 18);
-        TextRenderer.DrawText(
-            g,
-            _sensorName,
-            FluentTheme.FontBody8,
-            subRect,
-            FluentTheme.TextMuted,
-            TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter);
-    }
-}
-
-/// <summary>
-/// Sleek rounded connection status pill.
-/// </summary>
-internal sealed class FluentStatusPill : Control
-{
-    private string _text = "Connecting";
-    private Color _dotColor = FluentTheme.Warning;
-    private Color _bgTint = Color.FromArgb(54, 46, 28);
-    private Color _borderTint = Color.FromArgb(88, 72, 36);
-
-    public FluentStatusPill()
-    {
-        DoubleBuffered = true;
-        Size = new Size(124, 26);
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-    }
-
-    public void SetState(string text, Color dotColor)
-    {
-        _text = text;
-        _dotColor = dotColor;
-        _bgTint = Color.FromArgb(
-            32 + dotColor.R / 7,
-            32 + dotColor.G / 7,
-            32 + dotColor.B / 7);
-        _borderTint = Color.FromArgb(
-            42 + dotColor.R / 4,
-            42 + dotColor.G / 4,
-            42 + dotColor.B / 4);
-        Invalidate();
-    }
+    public static string Format(float? c) => c is float v ? v.ToString("0.0") : "--.-";
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        base.OnPaint(e);
         Graphics g = e.Graphics;
+        const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
+
+        DrawHistory(g);
+
+        TextRenderer.DrawText(g, _title, _label, new Point(S(16), S(14)), Theme.TextDim, flags);
+
+        string text = Format(_temp);
+        int width = TextRenderer.MeasureText(g, text, _number, Size.Empty, flags).Width;
+        TextRenderer.DrawText(g, text, _number, new Point(S(14), S(31)), _temp is null ? Theme.TextDim : Theme.Text, flags);
+        TextRenderer.DrawText(g, "°C", _unit, new Point(S(14) + width + S(4), S(41)), Theme.TextDim, flags);
+
+        TextRenderer.DrawText(g, _device, _label,
+            new Rectangle(S(16), S(84), Width - S(32), S(20)), Theme.TextDim, flags | TextFormatFlags.EndEllipsis);
+    }
+
+    /// <summary>Newest sample sits at the right edge; at least 10 degrees tall so idle noise stays flat.</summary>
+    private void DrawHistory(Graphics g)
+    {
+        int n = _history.Count;
+        if (n < 2) return;
+
+        float min = float.MaxValue, max = float.MinValue;
+        for (int i = 0; i < n; i++) { min = Math.Min(min, _history[i]); max = Math.Max(max, _history[i]); }
+        float range = Math.Max(10f, max - min), low = (min + max - range) / 2f;
+
+        float left = S(16), right = Width - S(16), top = S(114), height = S(28);
+        float step = (right - left) / (History.Capacity - 1);
+        var line = new PointF[n];
+        for (int i = 0; i < n; i++)
+            line[i] = new PointF(right - (n - 1 - i) * step, top + height - (_history[i] - low) / range * height);
+
+        Color color = Theme.ForTemp(_temp);
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        using var pen = new Pen(color, 1.75f * Scaling) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round };
+        g.DrawLines(pen, line);
+        float dot = 2.75f * Scaling;
+        using var brush = new SolidBrush(color);
+        g.FillEllipse(brush, line[n - 1].X - dot, line[n - 1].Y - dot, dot * 2, dot * 2);
+    }
 
-        var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-        using var path = FluentTheme.RoundedRect(rect, Height / 2f);
-        using var fill = new SolidBrush(_bgTint);
-        using var border = new Pen(_borderTint, 1f);
-        g.FillPath(fill, path);
-        g.DrawPath(border, path);
+    private void DisposeFonts() { _number?.Dispose(); _unit?.Dispose(); _label?.Dispose(); }
 
-        using var dotBrush = new SolidBrush(_dotColor);
-        g.FillEllipse(dotBrush, 10, (Height - 7) / 2f, 7, 7);
-
-        var textRect = new Rectangle(22, 0, Width - 28, Height);
-        TextRenderer.DrawText(
-            g,
-            _text,
-            FluentTheme.FontBody85Bold,
-            textRect,
-            FluentTheme.TextPrimary,
-            TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) DisposeFonts();
+        base.Dispose(disposing);
     }
 }
 
-internal enum FluentButtonKind
+/// <summary>Flat rounded button. A real Button, so keyboard and screen readers work.</summary>
+internal sealed class FlatButton : Button
 {
-    Secondary,
-    Primary,
-    Danger
-}
+    private bool _hover;
 
-/// <summary>
-/// Windows 11 rounded Fluent button with hover and press feedback.
-/// </summary>
-internal sealed class FluentButton : Control
-{
-    private bool _hovered;
-    private bool _pressed;
-
-    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public FluentButtonKind Kind { get; set; } = FluentButtonKind.Secondary;
-
-    public FluentButton(string text, FluentButtonKind kind = FluentButtonKind.Secondary)
+    public FlatButton(string text)
     {
         Text = text;
-        Kind = kind;
-        DoubleBuffered = true;
-        Cursor = Cursors.Hand;
-        Font = FluentTheme.Body(9.5f, kind == FluentButtonKind.Primary ? FontStyle.Bold : FontStyle.Regular);
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
     }
 
-    protected override void OnMouseEnter(EventArgs e) { _hovered = true; Invalidate(); base.OnMouseEnter(e); }
-    protected override void OnMouseLeave(EventArgs e) { _hovered = false; _pressed = false; Invalidate(); base.OnMouseLeave(e); }
-    protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { _pressed = true; Invalidate(); } base.OnMouseDown(e); }
-    protected override void OnMouseUp(MouseEventArgs e) { _pressed = false; Invalidate(); base.OnMouseUp(e); }
+    protected override void OnMouseEnter(EventArgs e) { _hover = true; base.OnMouseEnter(e); Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { _hover = false; base.OnMouseLeave(e); Invalidate(); }
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        Graphics g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-
-        (Color bg, Color border, Color fg) = Kind switch
-        {
-            FluentButtonKind.Primary => (
-                _pressed ? FluentTheme.AccentPressed : _hovered ? FluentTheme.AccentHover : FluentTheme.AccentFill,
-                Color.FromArgb(40, 150, 232),
-                Color.White),
-            FluentButtonKind.Danger => (
-                _pressed ? Color.FromArgb(56, 28, 32) : _hovered ? FluentTheme.DangerHover : FluentTheme.DangerBg,
-                FluentTheme.DangerBorder,
-                FluentTheme.Danger),
-            _ => (
-                _pressed ? FluentTheme.ControlPressed : _hovered ? FluentTheme.ControlHover : FluentTheme.ControlBg,
-                FluentTheme.ControlBorder,
-                FluentTheme.TextPrimary)
-        };
-
-        var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-        using var path = FluentTheme.RoundedRect(rect, 6f);
-        using var fill = new SolidBrush(bg);
-        using var pen = new Pen(border, 1f);
-        g.FillPath(fill, path);
-        g.DrawPath(pen, path);
-
-        TextRenderer.DrawText(
-            g,
-            Text,
-            Font,
-            ClientRectangle,
-            fg,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        e.Graphics.Clear(Parent is Card ? Theme.Card : Theme.Window);
+        float radius = Height * 0.2f;
+        bool focus = Focused && ShowFocusCues;
+        if (focus) Theme.FillRound(e.Graphics, Theme.Accent, ClientRectangle, radius);
+        RectangleF body = ClientRectangle;
+        if (focus) body.Inflate(-2, -2);
+        Theme.FillRound(e.Graphics, _hover ? Theme.ControlHover : Theme.Control, body, radius);
+        TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Theme.Text,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
 }
 
-/// <summary>
-/// Authentic Windows 11 pill toggle switch.
-/// </summary>
-internal sealed class FluentToggleSwitch : Control
+/// <summary>On/off switch built on CheckBox.</summary>
+internal sealed class Toggle : CheckBox
 {
-    private bool _checked;
-    private bool _hovered;
-
-    public event EventHandler? CheckedChanged;
-
-    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public bool Checked
+    public Toggle()
     {
-        get => _checked;
-        set
-        {
-            if (_checked == value) return;
-            _checked = value;
-            Invalidate();
-            CheckedChanged?.Invoke(this, EventArgs.Empty);
-        }
-    }
-
-    public FluentToggleSwitch()
-    {
-        DoubleBuffered = true;
-        Size = new Size(44, 22);
-        Cursor = Cursors.Hand;
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
-    }
-
-    protected override void OnMouseEnter(EventArgs e) { _hovered = true; Invalidate(); base.OnMouseEnter(e); }
-    protected override void OnMouseLeave(EventArgs e) { _hovered = false; Invalidate(); base.OnMouseLeave(e); }
-    protected override void OnClick(EventArgs e) { Checked = !Checked; base.OnClick(e); }
-    protected override void OnKeyDown(KeyEventArgs e)
-    {
-        if (e.KeyCode is Keys.Space or Keys.Enter)
-        {
-            Checked = !Checked;
-            e.Handled = true;
-        }
-        base.OnKeyDown(e);
+        AutoSize = false;
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(Theme.Card);
+        RectangleF track = ClientRectangle;
+        if (Focused && ShowFocusCues) Theme.FillRound(g, Theme.Text, track, Height);
+        track.Inflate(-2, -2);
+        Theme.FillRound(g, Checked ? Theme.Accent : Theme.ControlHover, track, Height);
+        float knob = track.Height * 0.68f, gap = (track.Height - knob) / 2f;
+        float x = Checked ? track.Right - gap - knob : track.X + gap;
+        using var brush = new SolidBrush(Checked ? Theme.Window : Theme.Text);
+        g.FillEllipse(brush, x, track.Y + gap, knob, knob);
+    }
+}
 
-        var trackRect = new RectangleF(1f, 1f, Width - 2f, Height - 2f);
-        using var trackPath = FluentTheme.RoundedRect(trackRect, (Height - 2f) / 2f);
+/// <summary>Row of choices; one RadioButton each, so arrow keys work.</summary>
+internal sealed class Segments : Panel
+{
+    public event Action<int>? Picked;
 
-        if (_checked)
+    public Segments(params string[] labels)
+    {
+        DoubleBuffered = true;
+        BackColor = Theme.Card;
+        for (int i = 0; i < labels.Length; i++)
         {
-            Color fillCol = _hovered ? Color.FromArgb(124, 215, 255) : FluentTheme.Accent;
-            using var fill = new SolidBrush(fillCol);
-            g.FillPath(fill, trackPath);
-
-            float knobSize = _hovered ? 14f : 12.5f;
-            float knobY = (Height - knobSize) / 2f;
-            float knobX = Width - knobSize - 5f;
-            using var knobBrush = new SolidBrush(Color.FromArgb(24, 24, 24));
-            g.FillEllipse(knobBrush, knobX, knobY, knobSize, knobSize);
+            int index = i;
+            var option = new Option { Text = labels[i] };
+            option.Click += (_, _) => Picked?.Invoke(index);
+            Controls.Add(option);
         }
-        else
-        {
-            Color fillCol = _hovered ? Color.FromArgb(56, 56, 56) : Color.FromArgb(43, 43, 43);
-            using var fill = new SolidBrush(fillCol);
-            using var border = new Pen(Color.FromArgb(156, 156, 156), 1.2f);
-            g.FillPath(fill, trackPath);
-            g.DrawPath(border, trackPath);
+    }
 
-            float knobSize = _hovered ? 14f : 12.5f;
-            float knobY = (Height - knobSize) / 2f;
-            float knobX = 5f;
-            using var knobBrush = new SolidBrush(Color.FromArgb(212, 212, 212));
-            g.FillEllipse(knobBrush, knobX, knobY, knobSize, knobSize);
+    public void Select(int index)
+    {
+        for (int i = 0; i < Controls.Count; i++) ((Option)Controls[i]).Checked = i == index;
+    }
+
+    protected override void OnPaint(PaintEventArgs e) =>
+        Theme.FillRound(e.Graphics, Theme.Window, ClientRectangle, Height * 0.2f);
+
+    protected override void OnLayout(LayoutEventArgs e)
+    {
+        const int pad = 2;
+        int n = Controls.Count, w = Width - pad * 2;
+        for (int i = 0; i < n; i++)
+            Controls[i].SetBounds(pad + w * i / n, pad, w * (i + 1) / n - w * i / n, Height - pad * 2);
+    }
+
+    private sealed class Option : RadioButton
+    {
+        public Option()
+        {
+            AutoSize = false;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(Theme.Window);
+            if (Checked)
+                Theme.FillRound(e.Graphics, Focused && ShowFocusCues ? Theme.ControlHover : Theme.Control, ClientRectangle, Height * 0.2f);
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Checked ? Theme.Text : Theme.TextDim,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         }
     }
 }
 
-/// <summary>
-/// Custom-painted Windows 11 dark-mode ComboBox with zero legacy Win32 gray chrome.
-/// </summary>
-internal sealed class FluentComboBox : ComboBox
+/// <summary>Dark look for the tray and GPU menus.</summary>
+internal sealed class DarkMenuRenderer : ToolStripProfessionalRenderer
 {
-    private const int WM_PAINT = 0x000F;
-    private bool _hovered;
-
-    public FluentComboBox()
-    {
-        DropDownStyle = ComboBoxStyle.DropDownList;
-        DrawMode = DrawMode.OwnerDrawFixed;
-        FlatStyle = FlatStyle.Flat;
-        ItemHeight = 24;
-        BackColor = FluentTheme.ControlBg;
-        ForeColor = FluentTheme.TextPrimary;
-        Font = FluentTheme.Body(9f);
-        IntegralHeight = false;
-        MaxDropDownItems = 8;
-    }
-
-    protected override void OnMouseEnter(EventArgs e) { _hovered = true; Invalidate(); base.OnMouseEnter(e); }
-    protected override void OnMouseLeave(EventArgs e) { _hovered = false; Invalidate(); base.OnMouseLeave(e); }
-
-    protected override void OnDrawItem(DrawItemEventArgs e)
-    {
-        if (e.Index < 0)
-            return;
-
-        bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
-        Color bg = selected ? Color.FromArgb(64, 64, 64) : Color.FromArgb(44, 44, 44);
-
-        using var bgBrush = new SolidBrush(bg);
-        e.Graphics.FillRectangle(bgBrush, e.Bounds);
-
-        if (selected)
-        {
-            using var accentBar = new SolidBrush(FluentTheme.Accent);
-            e.Graphics.FillRectangle(accentBar, e.Bounds.X + 2, e.Bounds.Y + 4, 3, e.Bounds.Height - 8);
-        }
-
-        string text = GetItemText(Items[e.Index]) ?? string.Empty;
-        var textRect = new Rectangle(e.Bounds.X + 10, e.Bounds.Y, e.Bounds.Width - 16, e.Bounds.Height);
-        TextRenderer.DrawText(
-            e.Graphics,
-            text,
-            Font,
-            textRect,
-            FluentTheme.TextPrimary,
-            TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-    }
-
-    protected override void WndProc(ref Message m)
-    {
-        base.WndProc(ref m);
-
-        if (m.Msg == WM_PAINT)
-        {
-            using Graphics g = Graphics.FromHwnd(Handle);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-
-            // Paint over Win32 default border & dropdown arrow with clean Windows 11 dark style
-            using var outerClear = new SolidBrush(FluentTheme.CardBg);
-            g.FillRectangle(outerClear, ClientRectangle);
-
-            var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-            using var path = FluentTheme.RoundedRect(rect, 6f);
-            Color fillCol = _hovered || DroppedDown ? FluentTheme.ControlHover : FluentTheme.ControlBg;
-            Color borderCol = Focused || DroppedDown ? FluentTheme.Accent : FluentTheme.ControlBorder;
-
-            using var fill = new SolidBrush(fillCol);
-            using var border = new Pen(borderCol, 1f);
-            g.FillPath(fill, path);
-            g.DrawPath(border, path);
-
-            // Selected item text
-            string text = SelectedIndex >= 0 ? (GetItemText(Items[SelectedIndex]) ?? string.Empty) : string.Empty;
-            var textRect = new Rectangle(10, 0, Width - 32, Height);
-            TextRenderer.DrawText(
-                g,
-                text,
-                Font,
-                textRect,
-                FluentTheme.TextPrimary,
-                TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-
-            // Crisp vector chevron
-            float cx = Width - 16f;
-            float cy = Height / 2f - 1.5f;
-            using var chevronPen = new Pen(FluentTheme.TextSecondary, 1.4f)
-            {
-                StartCap = LineCap.Round,
-                EndCap = LineCap.Round,
-                LineJoin = LineJoin.Round
-            };
-            g.DrawLines(chevronPen,
-            [
-                new PointF(cx - 4f, cy),
-                new PointF(cx, cy + 4f),
-                new PointF(cx + 4f, cy)
-            ]);
-        }
-    }
-}
-
-/// <summary>
-/// Windows 11 Dark Mode renderer for the taskbar system tray context menu.
-/// </summary>
-internal sealed class FluentDarkMenuRenderer : ToolStripProfessionalRenderer
-{
-    public FluentDarkMenuRenderer() : base(new DarkColorTable())
-    {
-        RoundedEdges = true;
-    }
-
-    protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
-    {
-        using var brush = new SolidBrush(Color.FromArgb(44, 44, 44));
-        e.Graphics.FillRectangle(brush, e.AffectedBounds);
-    }
+    protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e) => e.Graphics.Clear(Theme.Card);
+    protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
 
     protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
     {
-        var rect = new Rectangle(0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
-        using var pen = new Pen(Color.FromArgb(68, 68, 68), 1f);
-        e.Graphics.DrawRectangle(pen, rect);
+        using var pen = new Pen(Theme.ControlHover);
+        e.Graphics.DrawRectangle(pen, 0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
     }
 
     protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
     {
-        if (!e.Item.Enabled)
-            return;
-
-        if (e.Item.Selected)
-        {
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            var rect = new RectangleF(4, 1, e.Item.Width - 8, e.Item.Height - 2);
-            using var path = FluentTheme.RoundedRect(rect, 5f);
-            using var fill = new SolidBrush(Color.FromArgb(62, 62, 62));
-            e.Graphics.FillPath(fill, path);
-        }
+        if (e.Item.Enabled && e.Item.Selected)
+            Theme.FillRound(e.Graphics, Theme.ControlHover, new RectangleF(4, 1, e.Item.Width - 8, e.Item.Height - 2), 5);
     }
 
     protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
     {
-        e.TextColor = e.Item.Enabled ? FluentTheme.TextPrimary : FluentTheme.TextSecondary;
-        base.OnRenderItemText(e);
+        // The base class paints disabled items in system grey, unreadable on a dark menu
+        TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle,
+            e.Item.Enabled ? Theme.Text : Theme.TextDim, e.TextFormat);
     }
 
     protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
     {
-        int y = e.Item.Height / 2;
-        using var pen = new Pen(Color.FromArgb(62, 62, 62), 1f);
-        e.Graphics.DrawLine(pen, 10, y, e.Item.Width - 10, y);
+        using var pen = new Pen(Theme.ControlHover);
+        e.Graphics.DrawLine(pen, 10, e.Item.Height / 2, e.Item.Width - 10, e.Item.Height / 2);
     }
 
     protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
     {
+        Rectangle r = e.ImageRectangle;
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        var r = e.ImageRectangle;
-        using var pen = new Pen(FluentTheme.Accent, 2f)
+        using var pen = new Pen(Theme.Accent, Math.Max(1.6f, r.Width / 9f)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        e.Graphics.DrawLines(pen, new[]
         {
-            StartCap = LineCap.Round,
-            EndCap = LineCap.Round,
-            LineJoin = LineJoin.Round
-        };
-        e.Graphics.DrawLines(pen,
-        [
-            new PointF(r.Left + 3, r.Top + r.Height * 0.52f),
-            new PointF(r.Left + r.Width * 0.42f, r.Bottom - 4),
-            new PointF(r.Right - 3, r.Top + 4)
-        ]);
-    }
-
-    private sealed class DarkColorTable : ProfessionalColorTable
-    {
-        public override Color ToolStripDropDownBackground => Color.FromArgb(44, 44, 44);
-        public override Color ImageMarginGradientBegin => Color.FromArgb(44, 44, 44);
-        public override Color ImageMarginGradientMiddle => Color.FromArgb(44, 44, 44);
-        public override Color ImageMarginGradientEnd => Color.FromArgb(44, 44, 44);
-        public override Color MenuBorder => Color.FromArgb(68, 68, 68);
-        public override Color MenuItemBorder => Color.Transparent;
-        public override Color MenuItemSelected => Color.FromArgb(62, 62, 62);
+            new PointF(r.Left + r.Width * 0.2f, r.Top + r.Height * 0.52f),
+            new PointF(r.Left + r.Width * 0.42f, r.Top + r.Height * 0.74f),
+            new PointF(r.Left + r.Width * 0.82f, r.Top + r.Height * 0.28f)
+        });
     }
 }

@@ -1,322 +1,161 @@
+using System;
+using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Windows.Forms;
 using Microsoft.Win32;
 
 namespace FluxDisplay;
 
-public sealed class TrayAppContext : ApplicationContext
+internal sealed class TrayAppContext : ApplicationContext
 {
-    [DllImport("kernel32.dll")]
-    private static extern IntPtr GetCurrentProcess();
+    private readonly AppSettings _settings = AppSettings.Load();
+    private readonly HardwareMonitor _monitor = new();
+    private readonly HidDisplay _display = new();
+    private readonly History _cpuHistory = new(), _gpuHistory = new();
+    private readonly Icon _icon, _warningIcon;
+    private readonly NotifyIcon _tray;
+    private readonly ToolStripMenuItem _temps, _pause, _startup;
+    private readonly Timer _timer = new();
+    private readonly Timer _resume = new() { Interval = 1500 };
+    private readonly WindowActions _actions;
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool SetProcessWorkingSetSizeEx(IntPtr hProcess, nint minSize, nint maxSize, uint flags);
-
-    private readonly AppSettings _settings;
-    private readonly HardwareMonitor _monitor;
-    private readonly HidDisplay _display;
-    private readonly NotifyIcon _trayIcon;
-    private readonly ToolStripMenuItem _tempHeaderItem;
-    private readonly ToolStripMenuItem _statusItem;
-    private readonly ToolStripMenuItem _pauseItem;
-    private readonly ToolStripMenuItem _startupItem;
-    private readonly System.Windows.Forms.Timer _timer;
-    private readonly System.Windows.Forms.Timer _resumeTimer;
-    private readonly Icon _connectedIcon;
-    private readonly Icon _disconnectedIcon;
-
-    private MainForm? _mainForm;
-    private bool _paused;
-    private bool _suspended;
-    private bool _lastIconConnected;
-    private int _lastCpuTenths = int.MinValue;
-    private int _lastGpuTenths = int.MinValue;
-    private bool? _lastSentOk;
-    private bool? _lastPaused;
-    private TempReading _lastReading;
-    private string _lastStatusText = "Connecting...";
+    private MainForm? _window;
+    private TempReading _reading;
+    private bool _connected, _paused, _suspended;
 
     public TrayAppContext(bool startMinimized)
     {
-        _settings = AppSettings.Load();
-        _monitor = new HardwareMonitor
+        _icon = IconFactory.AppIcon();
+        _warningIcon = IconFactory.WithWarningDot(_icon);
+        _actions = new WindowActions { SettingsChanged = ApplySettings, TogglePause = TogglePause, Hide = HideWindow, Quit = Quit };
+
+        _temps = new ToolStripMenuItem { Enabled = false };
+        _pause = new ToolStripMenuItem("Pause", null, (_, _) => TogglePause());
+        _startup = new ToolStripMenuItem("Start with Windows", null, (_, _) =>
         {
-            PreferredCpuSensorId = _settings.CpuSensorId,
-            PreferredGpuSensorId = _settings.GpuSensorId
-        };
-        _display = new HidDisplay();
+            if (StartupTask.Set(!_startup!.Checked) is string error)
+                MessageBox.Show("Could not change the startup setting.\n\n" + error, "FluxDisplay", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        });
 
-        _connectedIcon = IconFactory.CreateTrayIcon(connected: true);
-        _disconnectedIcon = IconFactory.CreateTrayIcon(connected: false);
-
-        _tempHeaderItem = new ToolStripMenuItem("CPU: --.-°C  •  GPU: --.-°C") { Enabled = false };
-        _statusItem = new ToolStripMenuItem("Display: Connecting...") { Enabled = false };
-
-        var openItem = new ToolStripMenuItem("Open FluxDisplay", null, (_, _) => ShowMainWindow())
+        var menu = new ContextMenuStrip { Renderer = new DarkMenuRenderer(), Padding = new Padding(2, 5, 2, 5) };
+        menu.Items.AddRange(new ToolStripItem[]
         {
-            Font = FluentTheme.FontBody95Bold
-        };
+            _temps, new ToolStripSeparator(),
+            new ToolStripMenuItem("Open", null, (_, _) => ShowWindow()), _pause, _startup,
+            new ToolStripSeparator(), new ToolStripMenuItem("Quit", null, (_, _) => Quit())
+        });
+        menu.Opening += (_, _) => _startup.Checked = StartupTask.IsEnabled();
 
-        _pauseItem = new ToolStripMenuItem("Pause Display", null, (_, _) => TogglePause());
-
-        _startupItem = new ToolStripMenuItem("Start with Windows")
+        _tray = new NotifyIcon { Icon = _warningIcon, Text = "FluxDisplay", ContextMenuStrip = menu, Visible = true };
+        _tray.MouseClick += (_, e) =>
         {
-            Checked = AppSettings.IsStartWithWindowsEnabled()
-        };
-        _startupItem.Click += (_, _) =>
-        {
-            bool next = !_startupItem.Checked;
-            if (!AppSettings.SetStartWithWindows(next, out string? err))
-            {
-                MessageBox.Show(
-                    $"Could not update Windows startup task:\n{err}",
-                    "FluxDisplay",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Warning);
-            }
-            _startupItem.Checked = AppSettings.IsStartWithWindowsEnabled();
+            if (e.Button != MouseButtons.Left) return;
+            if (_window is null) ShowWindow(); else HideWindow();
         };
 
-        var exitItem = new ToolStripMenuItem("Close FluxDisplay", null, (_, _) => ExitApp());
-
-        var menu = new ContextMenuStrip
+        _timer.Tick += (_, _) => Tick();
+        _resume.Tick += (_, _) =>
         {
-            Renderer = new FluentDarkMenuRenderer(),
-            Font = FluentTheme.FontBody95,
-            BackColor = Color.FromArgb(44, 44, 44),
-            ForeColor = FluentTheme.TextPrimary,
-            ShowImageMargin = true,
-            Padding = new Padding(4, 6, 4, 6)
-        };
-
-        menu.Items.Add(_tempHeaderItem);
-        menu.Items.Add(_statusItem);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(openItem);
-        menu.Items.Add(_pauseItem);
-        menu.Items.Add(_startupItem);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(exitItem);
-
-        _trayIcon = new NotifyIcon
-        {
-            Icon = _disconnectedIcon,
-            Text = "FluxDisplay — Starting...",
-            ContextMenuStrip = menu,
-            Visible = true
-        };
-
-        _trayIcon.MouseClick += (_, e) =>
-        {
-            if (e.Button == MouseButtons.Left)
-                ToggleMainWindow();
-        };
-
-        _timer = new System.Windows.Forms.Timer
-        {
-            Interval = Math.Clamp(_settings.PollIntervalMs, 250, 10000)
-        };
-        _timer.Tick += (_, _) => PollAndSend();
-        _timer.Start();
-
-        // One-shot delayed reconnect after Windows wakes from Sleep/Hibernate
-        _resumeTimer = new System.Windows.Forms.Timer { Interval = 1500 };
-        _resumeTimer.Tick += (_, _) =>
-        {
-            _resumeTimer.Stop();
+            // USB needs a moment after wake before the display can be reopened
+            _resume.Stop();
             _suspended = false;
             _display.Disconnect();
             _display.TryConnect(force: true);
-            PollAndSend();
+            Tick();
         };
-
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
-        PollAndSend();
-
-        if (startMinimized)
-        {
-            TrimWorkingSet();
-        }
-        else
-        {
-            ShowMainWindow();
-        }
+        ApplySettings();
+        _timer.Start();
+        if (startMinimized) TrimMemory(); else ShowWindow();
     }
 
-    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
     {
         if (e.Mode == PowerModes.Suspend)
         {
             _suspended = true;
-            _resumeTimer.Stop();
+            _resume.Stop();
             _display.Disconnect();
         }
         else if (e.Mode == PowerModes.Resume)
         {
-            _resumeTimer.Stop();
-            _resumeTimer.Start();
+            _resume.Stop();
+            _resume.Start();
         }
     }
 
-    /// <summary>
-    /// Fast, zero-threadpool tick (~0.05 ms): 1 PawnIO read + 1 NVML/ADL2 call + 1 65-byte HID write.
-    /// Skips tray IPC and UI repaint work when values have not changed or the window is hidden.
-    /// </summary>
-    private void PollAndSend()
+    private void Tick()
     {
-        if (_suspended)
-            return;
+        if (_suspended) return;
+        _reading = _monitor.Read();
+        _cpuHistory.Add(_reading.Cpu);
+        _gpuHistory.Add(_reading.Gpu);
+        if (!_paused) _connected = _display.SendTemperatures(_reading.Cpu, _reading.Gpu, _settings.ShowDecimals);
+        Refresh();
+    }
 
-        TempReading reading = _monitor.ReadTemperatures();
-        _lastReading = reading;
+    private void Refresh()
+    {
+        string temps = $"CPU {TempCard.Format(_reading.Cpu)} °C   GPU {TempCard.Format(_reading.Gpu)} °C";
+        if (_temps.Text != temps) _temps.Text = _tray.Text = temps;
 
-        bool sentOk;
-        string statusText;
-        if (_paused)
-        {
-            sentOk = _display.IsConnected;
-            statusText = "Paused";
-        }
-        else
-        {
-            sentOk = _display.SendTemperatures(reading.CpuTempC ?? 0f, reading.GpuTempC ?? 0f);
-            statusText = sentOk
-                ? _display.StatusText
-                : (_display.LastError ?? _display.StatusText);
-        }
-        _lastStatusText = statusText;
+        Icon icon = _connected && !_paused ? _icon : _warningIcon;
+        if (_tray.Icon != icon) _tray.Icon = icon;
 
-        int cpuTenths = reading.CpuTempC.HasValue ? (int)Math.Round(reading.CpuTempC.Value * 10f) : int.MinValue;
-        int gpuTenths = reading.GpuTempC.HasValue ? (int)Math.Round(reading.GpuTempC.Value * 10f) : int.MinValue;
-
-        if (cpuTenths != _lastCpuTenths || gpuTenths != _lastGpuTenths)
-        {
-            _lastCpuTenths = cpuTenths;
-            _lastGpuTenths = gpuTenths;
-
-            string cpuStr = reading.CpuTempC.HasValue ? $"{reading.CpuTempC.Value:0.0}°C" : "--.-°C";
-            string gpuStr = reading.GpuTempC.HasValue ? $"{reading.GpuTempC.Value:0.0}°C" : "--.-°C";
-
-            _tempHeaderItem.Text = $"CPU: {cpuStr}  •  GPU: {gpuStr}";
-
-            string tip = $"FluxDisplay | CPU {cpuStr} GPU {gpuStr}";
-            _trayIcon.Text = tip.Length > 63 ? tip[..63] : tip;
-        }
-
-        if (_lastSentOk != sentOk || _lastPaused != _paused)
-        {
-            _lastSentOk = sentOk;
-            _lastPaused = _paused;
-            _statusItem.Text = _paused ? "Display: Paused" : $"Display: {(sentOk ? "Connected" : "Disconnected")}";
-
-            bool showConnected = sentOk && !_paused;
-            if (showConnected != _lastIconConnected)
-            {
-                _lastIconConnected = showConnected;
-                _trayIcon.Icon = showConnected ? _connectedIcon : _disconnectedIcon;
-            }
-        }
-
-        if (_mainForm is { IsDisposed: false, Visible: true })
-        {
-            _mainForm.UpdateView(reading, sentOk, _paused, statusText);
-        }
+        _window?.UpdateView(_reading, _connected, _paused, _display.LastError ?? "Display not found");
     }
 
     private void TogglePause()
     {
         _paused = !_paused;
-        _pauseItem.Text = _paused ? "Resume Display" : "Pause Display";
-        PollAndSend();
+        _pause.Text = _paused ? "Resume" : "Pause";
+        if (_paused) Refresh(); else Tick();
     }
 
     private void ApplySettings()
     {
-        _monitor.PreferredCpuSensorId = _settings.CpuSensorId;
-        _monitor.PreferredGpuSensorId = _settings.GpuSensorId;
-        _timer.Interval = Math.Clamp(_settings.PollIntervalMs, 250, 10000);
-        _startupItem.Checked = AppSettings.IsStartWithWindowsEnabled();
-        PollAndSend();
+        if (_monitor.PreferredGpuId != _settings.GpuSensorId)
+        {
+            _monitor.PreferredGpuId = _settings.GpuSensorId;
+            _gpuHistory.Clear();
+        }
+        _timer.Interval = _settings.PollIntervalMs;
+        Tick();
     }
 
-    private void ToggleMainWindow()
+    private void ShowWindow()
     {
-        if (_mainForm is { IsDisposed: false, Visible: true })
+        if (_window is null)
         {
-            HideAndReleaseMainWindow();
-            return;
+            _window = new MainForm(_settings, _monitor, _cpuHistory, _gpuHistory, _icon, _actions);
+            Refresh();
+            _window.Show();
         }
-        ShowMainWindow();
+        if (_window.WindowState == FormWindowState.Minimized) _window.WindowState = FormWindowState.Normal;
+        _window.Activate();
     }
 
-    public void ShowMainWindow()
+    /// <summary>The window is destroyed, not hidden, so the tray process stays small.</summary>
+    private void HideWindow()
     {
-        if (_mainForm is null || _mainForm.IsDisposed)
-        {
-            _mainForm = new MainForm(
-                _settings,
-                _monitor,
-                _connectedIcon,
-                ApplySettings,
-                TogglePause,
-                HideAndReleaseMainWindow,
-                ExitApp);
-        }
-        else
-        {
-            _mainForm.PopulateChoices();
-        }
-
-        _mainForm.UpdateView(_lastReading, _lastSentOk ?? false, _paused, _lastStatusText);
-        _mainForm.Show();
-        if (_mainForm.WindowState == FormWindowState.Minimized)
-            _mainForm.WindowState = FormWindowState.Normal;
-        _mainForm.Activate();
+        _window?.CloseForReal();
+        _window = null;
+        TrimMemory();
     }
 
-    /// <summary>
-    /// Completely disposes the dashboard window when hidden to the tray and trims unused pages
-    /// so background RAM stays minimal. Reopening recreates the window in under 15 ms.
-    /// </summary>
-    private void HideAndReleaseMainWindow()
+    public static void TrimMemory()
     {
-        if (_mainForm is { IsDisposed: false })
-        {
-            _mainForm.AllowClose();
-            _mainForm.Close();
-            _mainForm.Dispose();
-            _mainForm = null;
-        }
-        TrimWorkingSet();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        SetProcessWorkingSetSize(GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1));
     }
 
-    public static void TrimWorkingSet()
-    {
-        try
-        {
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-            GC.WaitForPendingFinalizers();
-            SetProcessWorkingSetSizeEx(GetCurrentProcess(), -1, -1, 0);
-        }
-        catch
-        {
-            // Non-fatal
-        }
-    }
-
-    private void ExitApp()
+    private void Quit()
     {
         _timer.Stop();
-        _trayIcon.Visible = false;
-
-        if (_mainForm is { IsDisposed: false })
-        {
-            _mainForm.AllowClose();
-            _mainForm.Close();
-            _mainForm.Dispose();
-            _mainForm = null;
-        }
-
+        _window?.CloseForReal();
+        _window = null;
         ExitThread();
     }
 
@@ -325,15 +164,19 @@ public sealed class TrayAppContext : ApplicationContext
         if (disposing)
         {
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
-            _resumeTimer.Dispose();
+            _resume.Dispose();
             _timer.Dispose();
-            _trayIcon.Visible = false;
-            _trayIcon.Dispose();
+            _tray.Visible = false;
+            _tray.Dispose();
+            _display.Clear();
             _display.Dispose();
             _monitor.Dispose();
-            _connectedIcon.Dispose();
-            _disconnectedIcon.Dispose();
+            _icon.Dispose();
+            _warningIcon.Dispose();
         }
         base.Dispose(disposing);
     }
+
+    [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] private static extern bool SetProcessWorkingSetSize(IntPtr process, IntPtr min, IntPtr max);
 }
